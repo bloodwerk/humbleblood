@@ -1,0 +1,295 @@
+namespace humbleblood
+
+const VERSION: str = "0.1.0"
+const DEFAULT_CONFIG: str = "[archive]\npath = \"~/Books/HumbleBundle\"\n\n[network]\nlive_enabled = false\n"
+
+@derive(std.Eq, Copy)
+priv enum Fault {
+    HomeUnavailable,
+    EmptyPath,
+    ConfigHomeNotAbsolute,
+    ArchiveNotDirectory,
+    InvalidExportFormat,
+    InvalidBackupFilter,
+    LiveOperationDisabled,
+    UnsupportedImportFormat,
+}
+
+
+@derive(cli.Command)
+priv struct GlobalOpts {
+    @cli.Command(long: "config", last_wins: true, value_name: "PATH", help: "Config file path")
+    config: Option<str>,
+    @cli.Command(long: "archive", last_wins: true, value_name: "PATH", help: "Archive directory")
+    archive: Option<str>,
+    @cli.Command(long: "json", help: "Write machine-readable output")
+    json: bool,
+}
+
+@derive(cli.Command, Copy)
+priv enum LibrarySubcommand {
+    @cli.Command(help: "List locally available and imported books")
+    List,
+}
+
+@derive(cli.Command)
+priv enum Subcommand {
+    @cli.Command(help: "Create the config file and archive directory without overwriting existing files")
+    Init,
+    @cli.Command(help: "Show offline scan and local artifact state")
+    Status,
+    @cli.Command(help: "Copy an existing ebook into the archive without deleting its source")
+    Import {
+        @cli.Command(positional: true, value_name: "PATH", help: "Path to an EPUB, PDF, or CBZ file")
+        path: str,
+    },
+    @cli.Command(help: "Recheck local archive artifacts against their recorded SHA-256")
+    Verify,
+    @cli.Command(help: "List the offline library")
+    Library { command: LibrarySubcommand },
+    @cli.Command(help: "Export a portable sanitized inventory")
+    Export {
+        @cli.Command(long: "format", value_name: "FORMAT", default: "json", help: "Output format: json or csv")
+        format: str,
+    },
+    @cli.Command(help: "Plan from cached inventory without contacting Humble")
+    Backup {
+        @cli.Command(long: "dry-run", help: "Print a deterministic offline plan only")
+        dry_run: bool,
+        @cli.Command(long: "format", value_name: "FORMATS", help: "Comma-separated format filter: epub, pdf, cbz")
+        formats: Option<str>,
+    },
+}
+
+@derive(cli.Command)
+@cli.Command(name: "humbleblood", about: "Local-first archive for purchased ebooks")
+priv struct Cli {
+    global: GlobalOpts,
+    command: Subcommand,
+}
+
+fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return std.path.join(home, path[2..].clone()) }
+    path.clone()
+}
+
+fn selected_path(primary: Option<str>, secondary: Option<str>, fallback: str, home: str) -> str fails { Fault } {
+    if primary is .Some(path) {
+        if path.is_empty() { fail Fault.EmptyPath }
+        return expand_home(path, home)
+    }
+    if secondary is .Some(path) {
+        if path.is_empty() { fail Fault.EmptyPath }
+        return expand_home(path, home)
+    }
+    expand_home(fallback, home)
+}
+
+fn config_path(home: str, xdg_config: Option<str>) -> str fails { Fault } {
+    let base: str = if xdg_config is .Some(path) {
+        if path.is_empty() { fail Fault.EmptyPath }
+        let resolved: str = expand_home(path, home)
+        if !std.path.is_abs(resolved) { fail Fault.ConfigHomeNotAbsolute }
+        resolved
+    } else {
+        std.path.join(home, ".config")
+    }
+    std.path.join(std.path.join(base, "humbleblood"), "config.toml")
+}
+
+fn invalid_config(msg: str) -> toml.Error {
+    toml.Error { line: 1u64, col: 1u64, offset: 0u64, msg: msg.clone() }
+}
+
+fn archive_path_from_text(text: str, fallback: str) -> str fails { toml.Error } {
+    let doc: toml.Value = toml.parse(text)?
+    let .Some(archive) = doc.get("archive") else { return fallback.clone() }
+    let .Table { .. } = archive else { fail invalid_config("archive must be a table") }
+    let .Some(path_value) = archive.get("path") else { return fallback.clone() }
+    let .Str { v } = path_value else { fail invalid_config("archive.path must be a string") }
+    if v.is_empty() { fail invalid_config("archive.path must not be empty") }
+    v
+}
+
+fn configured_archive_path(path: str, fallback: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, toml.Error } {
+    if !std.sys.Fs.exists(path)? { return fallback.clone() }
+    let text: str = try { std.sys.Fs.read_text(path)? } catch {
+        std.Malformed { .. } => fail invalid_config("config is not valid UTF-8"),
+        _ => ?,
+    }
+    archive_path_from_text(text, fallback)?
+}
+
+fn parent_dir(path: str) -> str fails { std.NotFound } {
+    std.path.parent(path)?
+}
+
+fn create_default_config(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    if std.sys.Fs.exists(path)? { return false }
+    std.sys.Fs.make_dir_all(parent_dir(path)?)?
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 0o600u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(DEFAULT_CONFIG).view_of())?
+    true
+}
+
+fn ensure_archive_dir(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, Fault } {
+    if std.sys.Fs.exists(path)? {
+        let meta: std.sys.Stat = std.sys.Fs.stat(path)?
+        if meta.kind == std.sys.FileKind.Dir { return false }
+        fail Fault.ArchiveNotDirectory
+    }
+    std.sys.Fs.make_dir_all(parent_dir(path)?)?
+    std.sys.Fs.create_dir_mode(path, 0o700u32)?
+    true
+}
+
+
+priv fn print_init(json: bool, config_created: bool, archive_created: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        if config_created || archive_created {
+            std.sys.Stdio.write_out("{\"status\":\"initialized\"}\n")?
+        } else {
+            std.sys.Stdio.write_out("{\"status\":\"already_initialized\"}\n")?
+        }
+    } else if config_created || archive_created {
+        std.sys.Stdio.write_out("Initialized configuration and archive directory.\n")?
+    } else {
+        std.sys.Stdio.write_out("Configuration and archive directory already exist.\n")?
+    }
+    0u8
+}
+
+priv fn print_status(json: bool, output: StatusOutput) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out(std.json.encode(output))?
+        std.sys.Stdio.write_out("\n")?
+    } else {
+        std.sys.Stdio.write_out("Scan state: ${output.scan_state}.\n")?
+        std.sys.Stdio.write_out("Asset revisions: ${output.asset_revisions}.\n")?
+        std.sys.Stdio.write_out("Local artifacts: ${output.local_artifacts}, changed: ${output.changed}, missing: ${output.missing}.\n")?
+    }
+    0u8
+}
+
+priv fn print_import(json: bool, result: ImportResult) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out(std.json.encode(result))?
+        std.sys.Stdio.write_out("\n")?
+    } else if result.imported {
+        std.sys.Stdio.write_out("Imported ${result.relative_path}.\n")?
+    } else {
+        std.sys.Stdio.write_out("Already imported: ${result.relative_path}.\n")?
+    }
+    0u8
+}
+
+priv fn print_verify(json: bool, summary: VerifySummary) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out(std.json.encode(summary))?
+        std.sys.Stdio.write_out("\n")?
+    } else {
+        std.sys.Stdio.write_out("Checked ${summary.checked}: unchanged ${summary.unchanged}, changed ${summary.changed}, missing ${summary.missing}.\n")?
+    }
+    if summary.changed > 0u64 || summary.missing > 0u64 { 6u8 } else { 0u8 }
+}
+
+priv fn print_library(json: bool, state: Inventory) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(render_library_list(state, json))?
+    if json { std.sys.Stdio.write_out("\n")? }
+    0u8
+}
+
+priv fn print_export(format: str, state: Inventory) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Fault } {
+    let output: str = if format == "json" {
+        render_inventory_json(state)
+    } else if format == "csv" {
+        export_csv(state)?
+    } else {
+        fail Fault.InvalidExportFormat
+    }
+    std.sys.Stdio.write_out(output)?
+    if format == "json" { std.sys.Stdio.write_out("\n")? }
+    0u8
+}
+
+
+priv fn print_backup(json: bool, report: BackupDryRun) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out(std.json.encode(report))?
+        std.sys.Stdio.write_out("\n")?
+    } else if report.actions.is_empty() {
+        std.sys.Stdio.write_out("Dry run: no cached purchase assets are available for planning (scan state: ${report.scan_state}).\n")?
+    } else {
+        std.sys.Stdio.write_out("Dry run: ${report.actions.len()} planned actions.\n")?
+    }
+    0u8
+}
+
+fn execute(cli: Cli) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.NotFound, std.json.Bad, std.Malformed, toml.Error, StateError, Fault } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(path) if !path.is_empty() => path,
+        _ => fail Fault.HomeUnavailable,
+    }
+    let default_archive: str = std.path.join(std.path.join(home, "Books"), "HumbleBundle")
+    let default_config: str = config_path(home, std.sys.Env.var("XDG_CONFIG_HOME"))?
+    let config_file: str = selected_path(cli.global.config, std.sys.Env.var("HUMBLEBLOOD_CONFIG"), default_config, home)?
+    if cli.command is Subcommand.Init {
+        let config_created: bool = create_default_config(config_file)?
+        let configured: str = configured_archive_path(config_file, default_archive)?
+        let archive: str = selected_path(cli.global.archive, std.sys.Env.var("HUMBLEBLOOD_ARCHIVE"), configured, home)?
+        let archive_created: bool = ensure_archive_dir(archive)?
+        let state_created: bool = initialize_archive_state(archive)?
+        return print_init(cli.global.json, config_created, archive_created || state_created)?
+    }
+    let configured: str = configured_archive_path(config_file, default_archive)?
+    let archive: str = selected_path(cli.global.archive, std.sys.Env.var("HUMBLEBLOOD_ARCHIVE"), configured, home)?
+    match cli.command {
+        .Status => print_status(cli.global.json, status_output(load_inventory(archive)?))?,
+        .Import { path } => print_import(cli.global.json, import_file(archive, path)?)?,
+        .Verify => print_verify(cli.global.json, verify_archive(archive)?)?,
+        .Library { command: .List } => print_library(cli.global.json, load_inventory(archive)?)?,
+        .Export { format } => print_export(format, load_inventory(archive)?)?,
+        .Backup { dry_run, formats } => {
+            if !dry_run { fail Fault.LiveOperationDisabled }
+            let filters: Vec<str> = parse_backup_formats(formats)?
+            print_backup(cli.global.json, backup_dry_run(archive, load_inventory(archive)?, filters))?
+        },
+        .Init => 0u8,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let parsed: Cli = try {
+            cli.try_parse_env_as<Cli>("humbleblood", VERSION)?
+        } catch { usage => return cli.report(move usage) }
+        try {
+            execute(parsed)?
+        } catch {
+            Fault.HomeUnavailable => { std.sys.Stdio.eprintln("humbleblood: HOME is unavailable"); 1u8 },
+            Fault.ConfigHomeNotAbsolute => { std.sys.Stdio.eprintln("humbleblood: XDG_CONFIG_HOME must be absolute"); 2u8 },
+            Fault.EmptyPath => { std.sys.Stdio.eprintln("humbleblood: path must not be empty"); 2u8 },
+            Fault.ArchiveNotDirectory => { std.sys.Stdio.eprintln("humbleblood: archive path is not a directory"); 1u8 },
+            Fault.InvalidExportFormat => { std.sys.Stdio.eprintln("humbleblood: export format must be json or csv"); 2u8 },
+            Fault.UnsupportedImportFormat => { std.sys.Stdio.eprintln("humbleblood: import expects an EPUB, PDF, or CBZ file"); 2u8 },
+            Fault.InvalidBackupFilter => { std.sys.Stdio.eprintln("humbleblood: backup format must be epub, pdf, or cbz"); 2u8 },
+            Fault.LiveOperationDisabled => { std.sys.Stdio.eprintln("humbleblood: live backup is disabled; pass --dry-run for offline planning"); 4u8 },
+            std.NotFound => { std.sys.Stdio.eprintln("humbleblood: path has no parent directory"); 2u8 },
+            toml.Error { line, col, msg, .. } => { std.sys.Stdio.eprintln("humbleblood: invalid config at $line:$col: $msg"); 2u8 },
+            StateError.InvalidState => { std.sys.Stdio.eprintln("humbleblood: invalid archive state"); 2u8 },
+            StateError.UnsupportedSchema { version } => { std.sys.Stdio.eprintln("humbleblood: unsupported archive state schema $version"); 2u8 },
+            StateError.UnsafeRelativePath => { std.sys.Stdio.eprintln("humbleblood: unsafe archive path in state"); 2u8 },
+            StateError.DuplicateRevision => { std.sys.Stdio.eprintln("humbleblood: duplicate asset revision in state"); 2u8 },
+            StateError.PathCollision => { std.sys.Stdio.eprintln("humbleblood: archive destination collides with an existing path"); 1u8 },
+            StateError.InvalidRevision => { std.sys.Stdio.eprintln("humbleblood: invalid asset revision"); 2u8 },
+            StateError.ArchiveNotDirectory => { std.sys.Stdio.eprintln("humbleblood: archive state path is not a directory"); 1u8 },
+            StateError.JournalConflict => { std.sys.Stdio.eprintln("humbleblood: archive journal conflicts with inventory"); 1u8 },
+            StateError.StaleGeneration => { std.sys.Stdio.eprintln("humbleblood: archive state changed concurrently"); 1u8 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("humbleblood: malformed archive state JSON"); 2u8 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("humbleblood: malformed text or checksum output"); 2u8 },
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("humbleblood: filesystem operation failed"); 1u8 },
+        }
+    }
+}

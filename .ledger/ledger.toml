@@ -1,0 +1,18 @@
+schema_version = 3
+
+[project]
+uuid = "925b7f0e-57a4-410a-ab98-f245485b9808"
+name = "humbleblood"
+
+[ledgers.taskledger.mounts.data]
+storage = "external"
+root = "../ledger"
+
+[ledgers.taskledger.mounts.runtime]
+storage = "user-data"
+
+[ledgers.taskledger.mounts.logs]
+storage = "user-data"
+
+[ledgers.taskledger.mounts.indexes]
+storage = "cache"

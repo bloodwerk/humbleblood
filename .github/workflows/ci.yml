@@ -1,0 +1,67 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86_64:
+    name: test and package (linux x86_64)
+    runs-on: ubuntu-24.04
+    env:
+      BLOOD_VERSION: "0.0.28"
+      BLOOD_ARCHIVE_SHA256: "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install pinned Blood toolchain
+        run: |
+          set -eu
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          curl -fsSL "${base}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          echo "${BLOOD_ARCHIVE_SHA256}  blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" | (cd /tmp && sha256sum -c -)
+          mkdir -p "${RUNNER_TEMP}/blood"
+          tar -xzf /tmp/blood.tar.gz -C "${RUNNER_TEMP}/blood"
+          test -x "${RUNNER_TEMP}/blood/blood"
+          test -s "${RUNNER_TEMP}/blood/std-store/sysroot.k2"
+          echo "${RUNNER_TEMP}/blood" >> "${GITHUB_PATH}"
+
+      - name: Verify pinned toolchain
+        run: |
+          set -eu
+          blood --version
+          blood --version | grep -q "${BLOOD_VERSION}"
+
+      - name: Check, lint, and test with loopback-only network (escape gate)
+        run: bash scripts/netns-test.sh
+
+      - name: License and notice gate
+        run: |
+          set -eu
+          test -s LICENSE
+          test -s THIRD_PARTY_NOTICES.md
+
+      - name: Package v0.1.0
+        run: bash scripts/package.sh
+
+      - name: Verify archive checksums and contents
+        run: |
+          set -eu
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          tar -tzf humbleblood-0.1.0-linux-x86_64.tar.gz | LC_ALL=C sort
+
+      - name: Compiler-free smoke of the packaged binary
+        run: bash scripts/smoke.sh
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: humbleblood-v0.1.0-linux-x86_64
+          path: |
+            dist/humbleblood-0.1.0-linux-x86_64.tar.gz
+            dist/SHA256SUMS.txt

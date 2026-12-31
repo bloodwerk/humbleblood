@@ -1,0 +1,104 @@
+namespace humbleblood
+
+const MAX_SESSION_COOKIE_BYTES: u64 = 4096u64
+const SESSION_COOKIE_PROMPT: str = "Humble session cookie (input hidden, not stored): "
+
+@derive(std.Eq, Copy)
+pub enum SessionError {
+    InvalidCookie,
+    InputTooLarge,
+}
+
+pub linear struct SessionCookie {
+    name: str,
+    value: std.bytes.Bytes,
+}
+
+priv fn valid_session_name(name: str) -> bool {
+    let prefix: str = "ory_session_"
+    if !name.starts_with(prefix) || name.len() == prefix.len() { return false }
+    for i in prefix.len()..name.len() {
+        let byte: u8 = name.byte(i)
+        if !((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_' || byte == '-') { return false }
+    }
+    true
+}
+
+priv fn valid_cookie_octet(byte: u8) -> bool {
+    byte == 33u8 || (byte >= 35u8 && byte <= 43u8) || (byte >= 45u8 && byte <= 58u8) || (byte >= 60u8 && byte <= 91u8) || (byte >= 93u8 && byte <= 126u8)
+}
+
+priv fn parse_session_cookie(input: [u8]) -> SessionCookie fails { SessionError } {
+    if input.is_empty() { fail SessionError.InvalidCookie }
+    if input.len() > MAX_SESSION_COOKIE_BYTES { fail SessionError.InputTooLarge }
+    let separator: u64 = for i in 0u64..input.len() {
+        if input[i] == '=' { break i }
+    } else {
+        fail SessionError.InvalidCookie
+    }
+    if separator == 0u64 || separator + 1u64 >= input.len() { fail SessionError.InvalidCookie }
+    let name: str = try { std.text.from_utf8_slice(input[0u64..separator])? } catch { std.Malformed { .. } => fail SessionError.InvalidCookie }
+    if !valid_session_name(name) { fail SessionError.InvalidCookie }
+    for i in separator + 1u64..input.len() { if !valid_cookie_octet(input[i]) { fail SessionError.InvalidCookie } }
+    let value: std.bytes.Bytes = std.bytes.Bytes.with_capacity(input.len() - separator - 1u64)
+    value.push_bytes(input[separator + 1u64..input.len()])
+    SessionCookie { name, value }
+}
+
+priv fn parse_session_input(input: [u8]) -> SessionCookie fails { SessionError } {
+    if input.len() > MAX_SESSION_COOKIE_BYTES { fail SessionError.InputTooLarge }
+    let end: u64 = input.len()
+    if end > 0u64 && input[end - 1u64] == '\n' {
+        end -= 1u64
+        if end > 0u64 && input[end - 1u64] == '\r' { end -= 1u64 }
+    } else if end > 0u64 && input[end - 1u64] == '\r' {
+        end -= 1u64
+    }
+    if end == 0u64 { fail SessionError.InvalidCookie }
+    for i in 0u64..end { if input[i] == '\n' || input[i] == '\r' { fail SessionError.InvalidCookie } }
+    parse_session_cookie(input[0u64..end])?
+}
+
+priv fn read_bounded_session_input() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError, SessionError } {
+    let input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_SESSION_COOKIE_BYTES)
+    let probe: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64)
+    defer probe.zeroize()
+    loop {
+        let remaining: u64 = MAX_SESSION_COOKIE_BYTES - input.len()
+        if remaining == 0u64 {
+            probe.clear()
+            let extra: u64 = try { std.sys.Stdio.read_in_max(mut probe, 1u64)? } catch {
+                error => { input.zeroize(); fail error },
+            }
+            if extra > 0u64 || probe.len() > 0u64 {
+                input.zeroize()
+                fail SessionError.InputTooLarge
+            }
+            break input
+        }
+        let got: u64 = try { std.sys.Stdio.read_in_max(mut input, remaining)? } catch {
+            error => { input.zeroize(); fail error },
+        }
+        if got == 0u64 { break input }
+    }
+}
+
+priv fn read_session_cookie() -> SessionCookie needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, SessionError } {
+    let input: std.bytes.Bytes = if std.sys.Stdio.is_tty(0i32) {
+        std.sys.Tty.prompt_no_echo(SESSION_COOKIE_PROMPT, MAX_SESSION_COOKIE_BYTES)?
+    } else {
+        read_bounded_session_input()?
+    }
+    defer input.zeroize()
+    parse_session_input(input.view_of())?
+}
+
+priv fn clear_session_cookie(move cookie: SessionCookie) {
+    let SessionCookie { name: _, value } = move cookie
+    value.zeroize()
+}
+
+priv fn session_cookie_value_is(cookie: view SessionCookie, expected: str) -> bool {
+    let bytes: Vec<u8> = std.bytes.of_str(expected)
+    cookie.value.view_of() == bytes.view_of()
+}

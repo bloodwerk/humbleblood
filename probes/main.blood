@@ -1,0 +1,12 @@
+namespace probes
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let before: u64 = std.perf.now_ns()
+        std.time.sleep(std.time.millis(5i64))
+        let after: u64 = std.perf.now_ns()
+        if after < before + 1_000_000u64 { return 1 }
+        std.sys.Stdio.write_out("humbleblood Blood feasibility probes\n")?
+        0
+    }
+}

@@ -1,0 +1,40 @@
+namespace humbleblood
+
+fn session_input_is_rejected(input: str) -> bool {
+    let bytes: Vec<u8> = std.bytes.of_str(input)
+    let result: Result<SessionCookie, SessionError> = try { parse_session_input(bytes.view_of())? }
+    match move result {
+        .Err(_) => true,
+        .Ok(cookie) => { clear_session_cookie(move cookie); false },
+    }
+}
+
+test "session cookie input accepts a single validated cookie and clears its bytes" {
+    let bytes: Vec<u8> = std.bytes.of_str("ory_session_abc-1=token-1_2~.==\r\n")
+    let cookie: SessionCookie = parse_session_input(bytes.view_of())?
+    assert cookie.name == "ory_session_abc-1"
+    assert session_cookie_value_is(cookie, "token-1_2~.==")
+    clear_session_cookie(move cookie)
+}
+
+test "session cookie input rejects invalid names, values, controls, and multiple lines" {
+    assert session_input_is_rejected("session_abc=token")
+    assert session_input_is_rejected("ory_session_=token")
+    assert session_input_is_rejected("ory_session_abc=")
+    assert session_input_is_rejected("ory_session_abc=token value")
+    assert session_input_is_rejected("ory_session_abc=token;other=value")
+    assert session_input_is_rejected("ory_session_abc=token\r\nInjected: yes")
+}
+
+test "session cookie input is bounded" {
+    let large: str = "ory_session_abc="
+    for _ in 0u64..MAX_SESSION_COOKIE_BYTES { large.push("x") }
+    let bytes: Vec<u8> = std.bytes.of_str(large)
+    let result: Result<SessionCookie, SessionError> = try { parse_session_input(bytes.view_of())? }
+    let too_large: bool = match move result {
+        .Err(SessionError.InputTooLarge) => true,
+        .Err(_) => false,
+        .Ok(cookie) => { clear_session_cookie(move cookie); false },
+    }
+    assert too_large
+}

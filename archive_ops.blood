@@ -1,0 +1,266 @@
+namespace humbleblood
+
+priv struct FileDigest {
+    size_bytes: u64,
+    sha256: str,
+}
+
+@derive(std.Json)
+priv struct ImportResult {
+    imported: bool,
+    artifact_id: str,
+    relative_path: str,
+}
+
+@derive(std.Json, Copy)
+priv struct VerifySummary {
+    schema_version: u64,
+    generation: u64,
+    checked: u64,
+    unchanged: u64,
+    changed: u64,
+    missing: u64,
+}
+
+priv fn hash_regular_file(path: str) -> FileDigest needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow, 0u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let metadata: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+    if metadata.kind != std.sys.FileKind.File { fail std.sys.io_of(std.os.EINVAL, path) }
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536u64)
+    let hash: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let size: u64 = 0u64
+    loop {
+        let count: u64 = std.sys.Fs.read_some(fd, mut buffer)?
+        if count == 0u64 { break () }
+        size += count
+        hash.update(buffer.view_of())
+        buffer.clear()
+    }
+    FileDigest { size_bytes: size, sha256: std.enc.hex_str(hash.finish()) }
+}
+
+priv fn import_title_and_format(path: str) -> (str, str) fails { std.NotFound, Fault } {
+    let name: str = std.path.file_name(path)?
+    let dot: u64 = std.text.rfind(name, ".") catch { NotFound => fail Fault.UnsupportedImportFormat }
+    if dot == 0u64 || dot + 1u64 >= name.len() { fail Fault.UnsupportedImportFormat }
+    let format: str = std.text.ascii_lower_str(name[dot + 1u64..].clone())
+    if format != "epub" && format != "pdf" && format != "cbz" { fail Fault.UnsupportedImportFormat }
+    (name[..dot].clone(), format)
+}
+
+priv fn import_file(archive: str, source: str) -> ImportResult needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.json.Bad, std.Malformed, StateError, Fault } {
+    initialize_archive_state(archive)?
+    let source_stat: std.sys.Stat = std.sys.Fs.stat(source)?
+    if source_stat.kind != std.sys.FileKind.File { fail std.sys.io_of(std.os.EINVAL, source) }
+    let (title, format): (str, str) = import_title_and_format(source)?
+    let source_digest: FileDigest = hash_regular_file(source)?
+    let relative_path: str = safe_asset_relative_path(AssetPathRequest {
+        purchase_title: "Imported",
+        purchase_id: "local-import",
+        asset_title: title,
+        asset_id: source_digest.sha256.clone(),
+        format: format.clone(),
+        revision: 1u64,
+    })?
+    let .Some(target) = resolved_destination(archive, relative_path)? else { fail StateError.PathCollision }
+    if std.sys.Fs.exists(target)? {
+        if std.sys.Fs.stat(target)?.kind != std.sys.FileKind.File { fail StateError.PathCollision }
+        let existing_digest: FileDigest = hash_regular_file(target)?
+        if existing_digest.size_bytes != source_digest.size_bytes || existing_digest.sha256 != source_digest.sha256 { fail StateError.PathCollision }
+    } else {
+        std.sys.Fs.make_dir_all(std.path.parent(target)?)?
+        let .Some(safe_target) = resolved_destination(archive, relative_path)? else { fail StateError.PathCollision }
+        let copied: u64 = std.sys.Fs.copy_file_with(source, safe_target, std.sys.CopyOptions { overwrite: .FailIfExists, mode: .Default })?
+        if copied != source_digest.size_bytes { fail StateError.InvalidState }
+        let copied_digest: FileDigest = hash_regular_file(safe_target)?
+        if copied_digest.size_bytes != source_digest.size_bytes || copied_digest.sha256 != source_digest.sha256 { fail StateError.InvalidState }
+    }
+    let artifact_id: str = "local:${source_digest.sha256}:$format:${stable_id_suffix(relative_path)}"
+    let artifact: LocalArtifact = LocalArtifact {
+        artifact_id: artifact_id.clone(),
+        asset_id: .None,
+        relative_path: relative_path.clone(),
+        format,
+        size_bytes: source_digest.size_bytes,
+        sha256: source_digest.sha256,
+        verification_status: .LocalOnly,
+        publisher_md5: .None,
+        integrity_status: .LocalOnly,
+    }
+    let state: Inventory = load_inventory(archive)?
+    let previous_generation: u64 = state.generation
+    let updated: Inventory = inventory_add_local_artifact(move state, artifact)?
+    let imported: bool = updated.generation != previous_generation
+    if imported { save_inventory(archive, updated)? }
+    ImportResult { imported, artifact_id, relative_path }
+}
+
+priv fn verify_archive(archive: str) -> VerifySummary needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, StateError } {
+    let state: Inventory = load_inventory(archive)?
+    let checked: u64 = 0u64
+    let unchanged: u64 = 0u64
+    let changed: u64 = 0u64
+    let missing: u64 = 0u64
+    let status_changed: bool = false
+    let artifacts: Vec<LocalArtifact> = Vec.new<LocalArtifact>()
+    for artifact in state.local_artifacts {
+        let path: str = std.path.join(archive, artifact.relative_path)
+        let status: ArtifactStatus = if !std.sys.Fs.exists(path)? {
+            .Missing
+        } else if std.sys.Fs.stat(path)?.kind != std.sys.FileKind.File {
+            .Changed
+        } else {
+            let digest: FileDigest = hash_regular_file(path)?
+            if digest.size_bytes == artifact.size_bytes && digest.sha256 == artifact.sha256 { .LocalOnly } else { .Changed }
+        }
+        let integrity_status: IntegrityStatus = if status == .Changed { .Corrupt } else { artifact.integrity_status }
+        checked += 1u64
+        if status == .LocalOnly { unchanged += 1u64 }
+        if status == .Changed { changed += 1u64 }
+        if status == .Missing { missing += 1u64 }
+        if status != artifact.verification_status || integrity_status != artifact.integrity_status { status_changed = true }
+        artifacts.push(LocalArtifact {
+            artifact_id: artifact.artifact_id.clone(),
+            asset_id: artifact.asset_id.clone(),
+            relative_path: artifact.relative_path.clone(),
+            format: artifact.format.clone(),
+            size_bytes: artifact.size_bytes,
+            sha256: artifact.sha256.clone(),
+            verification_status: status,
+            publisher_md5: artifact.publisher_md5.clone(),
+            integrity_status,
+        })
+    }
+    let generation: u64 = if status_changed {
+        if state.generation == std.u64.MAX { fail StateError.StaleGeneration }
+        state.local_artifacts = artifacts
+        state.generation += 1u64
+        save_inventory(archive, state)?
+        state.generation
+    } else { state.generation }
+    VerifySummary { schema_version: CURRENT_STATE_SCHEMA, generation, checked, unchanged, changed, missing }
+}
+
+priv fn artifact_status_name(status: ArtifactStatus) -> str {
+    match status {
+        .LocalOnly => "local_only",
+        .Changed => "changed",
+        .Missing => "missing",
+    }
+}
+
+priv fn integrity_status_name(status: IntegrityStatus) -> str {
+    match status {
+        .LocalOnly => "local_only",
+        .PublisherVerified => "publisher_verified",
+        .Corrupt => "corrupt",
+    }
+}
+
+priv fn csv_cell(value: str) -> str fails { std.Malformed } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    let formula: bool = loop (i: u64 = 0u64) {
+        if i >= value.len() { break false }
+        let byte: u8 = value.byte(i)
+        if byte == 32u8 || (byte >= 9u8 && byte <= 13u8) { continue(i + 1u64) }
+        break byte == 61u8 || byte == 43u8 || byte == 45u8 || byte == 64u8
+    }
+    bytes.push_byte(34u8)
+    if formula { bytes.push_byte(39u8) }
+    for i in 0u64..value.len() {
+        let byte: u8 = value.byte(i)
+        if byte == 34u8 { bytes.push_byte(34u8) }
+        bytes.push_byte(byte)
+    }
+    bytes.push_byte(34u8)
+    std.text.from_utf8_slice(bytes.view_of())?
+}
+
+priv fn export_csv(state: Inventory) -> str fails { std.Malformed } {
+    let output: str = "\"record_type\",\"id\",\"asset_id\",\"revision\",\"path\",\"format\",\"size_bytes\",\"sha256\",\"verification_status\",\"integrity_status\",\"publisher_md5\"\n"
+    for asset in state.assets {
+        output.push(csv_cell("asset_revision")?)
+        output.push(",")
+        output.push(csv_cell(asset.asset_id)?)
+        output.push(",")
+        output.push(csv_cell(asset.asset_id)?)
+        output.push(",")
+        output.push(csv_cell(std.text.show(asset.revision))?)
+        output.push(",")
+        output.push(csv_cell(asset.relative_path)?)
+        output.push(",\"\",\"\",")
+        output.push(csv_cell(asset.sha256.clone().unwrap_or(""))?)
+        output.push(",\"unknown\",\"unknown\",\"\"\n")
+    }
+    for artifact in state.local_artifacts {
+        output.push(csv_cell("local_artifact")?)
+        output.push(",")
+        output.push(csv_cell(artifact.artifact_id)?)
+        output.push(",")
+        output.push(csv_cell(artifact.asset_id.clone().unwrap_or(""))?)
+        output.push(",\"\",")
+        output.push(csv_cell(artifact.relative_path)?)
+        output.push(",")
+        output.push(csv_cell(artifact.format)?)
+        output.push(",")
+        output.push(csv_cell(std.text.show(artifact.size_bytes))?)
+        output.push(",")
+        output.push(csv_cell(artifact.sha256)?)
+        output.push(",")
+        output.push(csv_cell(artifact_status_name(artifact.verification_status))?)
+        output.push(",")
+        output.push(csv_cell(integrity_status_name(artifact.integrity_status))?)
+        output.push(",")
+        output.push(csv_cell(artifact.publisher_md5.clone().unwrap_or(""))?)
+        output.push("\n")
+    }
+    output
+}
+
+
+@derive(std.Json)
+priv struct StatusOutput {
+    schema_version: u64,
+    generation: u64,
+    scan_state: str,
+    asset_revisions: u64,
+    local_artifacts: u64,
+    changed: u64,
+    missing: u64,
+}
+
+priv fn status_output(state: Inventory) -> StatusOutput {
+    let changed: u64 = 0u64
+    let missing: u64 = 0u64
+    for artifact in state.local_artifacts {
+        if artifact.verification_status == .Changed { changed += 1u64 }
+        if artifact.verification_status == .Missing { missing += 1u64 }
+    }
+    StatusOutput {
+        schema_version: CURRENT_STATE_SCHEMA,
+        generation: state.generation,
+        scan_state: if state.last_scan_at is .None { "never_scanned" } else if state.last_scan_complete { "inventory_present" } else { "incomplete_scan" },
+        asset_revisions: state.assets.len(),
+        local_artifacts: state.local_artifacts.len(),
+        changed,
+        missing,
+    }
+}
+
+priv fn render_library_list(state: Inventory, json: bool) -> str {
+    if json { return std.json.encode(state) }
+    let output: str = ""
+    if state.assets.is_empty() && state.local_artifacts.is_empty() { return "Library is empty.\n" }
+    for asset in state.assets {
+        output.push("asset_revision\t${asset.revision}\t${asset.relative_path}\t${asset.asset_id}\n")
+    }
+    for artifact in state.local_artifacts {
+        output.push("${artifact_status_name(artifact.verification_status)}\t${artifact.format}\t${artifact.size_bytes}\t${artifact.relative_path}\n")
+    }
+    output
+}
+
+priv fn render_inventory_json(state: Inventory) -> str {
+    std.json.encode(state)
+}

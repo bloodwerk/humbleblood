@@ -1,0 +1,118 @@
+namespace humbleblood
+
+fn fake_rsc_page(payload: str, chunk_bytes: u64) -> str {
+    let html: str = "<html><body><script>self.__next_f.push([0])</script>"
+    let start: u64 = 0u64
+    while start < payload.len() {
+        let end: u64 = std.num.min<u64>(payload.len(), start + chunk_bytes)
+        let literal: str = std.json.encode(payload[start..end].clone())
+        html.push("<script>self.__next_f.push([1,")
+        html.push(literal)
+        html.push("])</script>")
+        start = end
+    }
+    html.push("</body></html>")
+    html
+}
+
+fn library_error_is(html: str, expected: ProtocolError) -> bool {
+    let result: Result<Vec<Purchase>, ProtocolError> = try { parse_library_html(html)? }
+    if result is .Err(error) { error == expected } else { false }
+}
+
+fn detail_error_is(html: str, purchase_id: str, expected: ProtocolError) -> bool {
+    let result: Result<PurchaseDetail, ProtocolError> = try { parse_purchase_page(html, purchase_id)? }
+    if result is .Err(error) { error == expected } else { false }
+}
+
+test "RSC frame decoding handles chunk type and escaped payload" {
+    assert frame_string("[1,\"hello\\nworld\"]")? == Option.Some("hello\nworld")
+    assert frame_string("[0]")? is .None
+    let payload: str = "3:{\"title\":\"Synthetic\"}\n"
+    let html: str = fake_rsc_page(payload, 7u64)
+    assert extract_rsc_payload(html)? == payload
+}
+
+test "library parser joins split chunks and decodes escaped unicode without trusting item ids" {
+    let payload: str = "1:\"$$Sreact.fragment\"\n2:I[100001,[],\"LibraryGrid\"]\n3:{\"items\":[{\"id\":\"entitlement-item-1\",\"title\":\"Caf\\u00e9 \\\"Quoted\\\" Guide\",\"itemType\":\"content-entitlement\",\"href\":\"/home/library/purchase-1\"}]}\n4:{\"recent\":[{\"id\":\"entitlement-item-1\",\"title\":\"Caf\\u00e9 \\\"Quoted\\\" Guide\",\"itemType\":\"content-entitlement\",\"href\":\"/home/library/purchase-1\"}]}\n"
+    let purchases: Vec<Purchase> = parse_library_html(fake_rsc_page(payload, 19u64))?
+    assert purchases.len() == 1u64
+    assert purchases[0].id == "purchase-1"
+    assert purchases[0].title == "Café \"Quoted\" Guide"
+    assert purchases[0].href == "/home/library/purchase-1"
+}
+
+test "purchase parser emits only DRM-free ebook formats and normalizes publisher hashes" {
+    let row: str = "3:{\"productEntitlementId\":\"product-entitlement-9\",\"userLibraryItem\":{\"title\":\"Synthetic Bundle\",\"entitlements\":{\"downloads\":[{\"id\":\"ebook-entitlement-1\",\"title\":\"Synthetic Book\",\"type\":\"download_drm_free\",\"downloads\":[{\"key\":\"book_ebook\",\"platform\":\"ebook\",\"downloadStruct\":[{\"name\":\"EPUB\",\"fileSize\":2121,\"md5\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"sha1\":\"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB\",\"url\":{\"web\":\"synthetic.epub\"}},{\"name\":\"PDF\",\"fileSize\":null,\"md5\":\"XUFAKrxLKna5cZ2REBfFkg==\",\"url\":{\"web\":\"synthetic.pdf\"}},{\"name\":\"Archive\",\"fileSize\":99,\"url\":{\"web\":\"source.zip\"}}]},{\"key\":\"book_other\",\"platform\":\"other\",\"downloadStruct\":[{\"name\":\"CBZ\",\"fileSize\":88,\"url\":{\"web\":\"synthetic.cbz\"}}]},{\"key\":\"audio\",\"platform\":\"audio\",\"downloadStruct\":[{\"name\":\"EPUB\",\"fileSize\":1,\"url\":{\"web\":\"wrong-platform.epub\"}}]}],\"unavailableAfter\":\"2027-11-26T21:49:19.448Z\"},{\"id\":\"stream-1\",\"title\":\"Synthetic Stream\",\"type\":\"download_streaming\",\"downloads\":[{\"key\":\"stream_ebook\",\"platform\":\"ebook\",\"downloadStruct\":[{\"name\":\"EPUB\",\"fileSize\":1,\"url\":{\"web\":\"stream.epub\"}}]}]}]}}}\n"
+    let payload: str = "1:\"$$Sreact.fragment\"\n"
+    payload.push(row)
+    payload.push(row)
+    let html: str = fake_rsc_page(payload, 37u64)
+    let detail: PurchaseDetail = parse_purchase_page(html, "purchase-route-7")?
+
+    assert detail.purchase_id == "purchase-route-7"
+    assert detail.product_entitlement_id == "product-entitlement-9"
+    assert detail.title == "Synthetic Bundle"
+    assert detail.assets.len() == 3u64
+    assert detail.assets[0].format == "epub"
+    assert detail.assets[0].file_label == "EPUB"
+    assert detail.assets[0].filename == "synthetic.epub"
+    assert detail.assets[0].publisher_md5 == Option.Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert detail.assets[0].publisher_sha1 == Option.Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    assert detail.assets[0].available_until == Option.Some("2027-11-26T21:49:19.448Z")
+    assert detail.assets[1].format == "pdf"
+    assert detail.assets[1].size_bytes == Option.None
+    assert detail.assets[1].publisher_md5 == Option.Some("5d41402abc4b2a76b9719d911017c592")
+    assert detail.assets[2].platform == .Other
+    assert detail.assets[2].format == "cbz"
+}
+
+test "purchase parser rejects malformed checksums and unsafe file keys" {
+    let row: str = "3:{\"productEntitlementId\":\"product-1\",\"userLibraryItem\":{\"title\":\"Synthetic\",\"entitlements\":{\"downloads\":[{\"id\":\"book-1\",\"title\":\"Book\",\"type\":\"download_drm_free\",\"downloads\":[{\"key\":\"book_ebook\",\"platform\":\"ebook\",\"downloadStruct\":[{\"name\":\"EPUB\",\"md5\":\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\",\"url\":{\"web\":\"book.epub\"}}]}]}]}}}\n"
+    let bad_checksum: str = fake_rsc_page(row, 100u64)
+    assert detail_error_is(bad_checksum, "purchase-route", .InvalidChecksum)
+    let unsafe_key: str = fake_rsc_page(row.replace("book.epub", "../book.epub"), 100u64)
+    assert detail_error_is(unsafe_key, "purchase-route", .InvalidFilename)
+}
+
+test "parser rejects missing fields, unsafe hrefs, malformed rows, and conflicting duplicates" {
+    let missing_href: str = fake_rsc_page("3:{\"items\":[{\"id\":\"item-1\",\"title\":\"Synthetic\",\"itemType\":\"content-entitlement\"}]}\n", 80u64)
+    assert library_error_is(missing_href, .MissingField)
+
+    let unsafe_href: str = fake_rsc_page("3:{\"items\":[{\"id\":\"item-1\",\"title\":\"Synthetic\",\"itemType\":\"content-entitlement\",\"href\":\"https://example.invalid/home/library/p-1\"}]}\n", 80u64)
+    assert library_error_is(unsafe_href, .InvalidPurchaseHref)
+
+    let malformed: str = fake_rsc_page("3:{\"items\":[}\n", 80u64)
+    assert library_error_is(malformed, .MalformedFrame)
+
+    let conflict_payload: str = "3:{\"items\":[{\"id\":\"item-1\",\"title\":\"First\",\"itemType\":\"content-entitlement\",\"href\":\"/home/library/p-1\"}]}\n4:{\"items\":[{\"id\":\"item-2\",\"title\":\"Changed title\",\"itemType\":\"content-entitlement\",\"href\":\"/home/library/p-1\"}]}\n"
+    assert library_error_is(fake_rsc_page(conflict_payload, 128u64), .ConflictingPurchase)
+}
+
+test "parser distinguishes absent RSC, malformed chunk, and unsupported detail shape" {
+    assert library_error_is("<html><body>error</body></html>", .NoRscFrames)
+    assert library_error_is("<script>self.__next_f.push([1,5])</script>", .MalformedChunk)
+    assert detail_error_is(fake_rsc_page("1:\"$$Sreact.fragment\"\n", 64u64), "purchase-1", .MissingPurchaseDetail)
+}
+
+test "parser bounds HTML and rejects over-deep JSON frames" {
+    let oversized: str = ""
+    for _ in 0u64..(MAX_PROTOCOL_HTML_BYTES + 1u64) { oversized.push("x") }
+    assert library_error_is(oversized, .HtmlTooLarge)
+
+    let nested: str = "3:"
+    for _ in 0u64..(MAX_RSC_JSON_DEPTH + 1u64) { nested.push("[") }
+    nested.push("0")
+    for _ in 0u64..(MAX_RSC_JSON_DEPTH + 1u64) { nested.push("]") }
+    nested.push("\n")
+    assert library_error_is(fake_rsc_page(nested, 4096u64), .MalformedFrame)
+}
+
+test "composite asset identifiers use unambiguous length-prefixed UTF-8 components" {
+    let left: str = composite_asset_id(AssetIdParts { purchase_id: "p|x", product_entitlement_id: "e", entitlement_id: "b", platform: .Ebook, download_key: "k", filename: "file.epub" })
+    let right: str = composite_asset_id(AssetIdParts { purchase_id: "p", product_entitlement_id: "x|e", entitlement_id: "b", platform: .Ebook, download_key: "k", filename: "file.epub" })
+    let unicode: str = composite_asset_id(AssetIdParts { purchase_id: "p-猫", product_entitlement_id: "e", entitlement_id: "b", platform: .Ebook, download_key: "k", filename: "file.epub" })
+    assert left != right
+    assert std.json.encode<Platform>(.Ebook) == "\"ebook\""
+    assert unicode == composite_asset_id(AssetIdParts { purchase_id: "p-猫", product_entitlement_id: "e", entitlement_id: "b", platform: .Ebook, download_key: "k", filename: "file.epub" })
+}

@@ -1,0 +1,120 @@
+namespace humbleblood
+
+test "offline import copies and records one local-only artifact idempotently" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-import")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let source: str = std.path.join(root, "A Book.epub")
+        let content: str = "synthetic ebook bytes café"
+        std.sys.Fs.write_atomic(source, std.bytes.of_str(content))?
+
+        let result: ImportResult = import_file(archive, source)?
+        assert result.imported
+        assert std.sys.Fs.read_text(source)? == content
+        let destination: str = std.path.join(archive, result.relative_path)
+        assert std.sys.Fs.read_text(destination)? == content
+        let state: Inventory = load_inventory(archive)?
+        assert state.local_artifacts.len() == 1u64
+        assert state.local_artifacts[0].asset_id is .None
+        assert state.local_artifacts[0].verification_status == .LocalOnly
+        assert state.local_artifacts[0].sha256 == std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(content).view_of()))
+
+        let second: ImportResult = import_file(archive, source)?
+        assert !second.imported
+        assert second.relative_path == result.relative_path
+        assert load_inventory(archive)?.generation == state.generation
+    }
+}
+
+test "verification detects changed and missing imports without replacing the baseline" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-verify")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let source: str = std.path.join(root, "verified.pdf")
+        std.sys.Fs.write_atomic(source, std.bytes.of_str("original file"))?
+        let imported: ImportResult = import_file(archive, source)?
+        let destination: str = std.path.join(archive, imported.relative_path)
+        let baseline: Inventory = load_inventory(archive)?
+
+        let initial: VerifySummary = verify_archive(archive)?
+        assert initial.checked == 1u64 && initial.unchanged == 1u64
+        std.sys.Fs.write_atomic(destination, std.bytes.of_str("tampered file"))?
+        let changed: VerifySummary = verify_archive(archive)?
+        assert changed.changed == 1u64 && changed.missing == 0u64
+        let after_change: Inventory = load_inventory(archive)?
+        assert after_change.local_artifacts[0].verification_status == .Changed
+        assert after_change.local_artifacts[0].sha256 == baseline.local_artifacts[0].sha256
+
+        std.sys.Fs.remove_tree(destination)?
+        let missing: VerifySummary = verify_archive(archive)?
+        assert missing.missing == 1u64 && missing.changed == 0u64
+        assert load_inventory(archive)?.local_artifacts[0].verification_status == .Missing
+    }
+}
+
+test "list and exports are portable, round-trip inventory and protect spreadsheet formulas" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-export")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let source: str = std.path.join(root, "=SUM(1,1).cbz")
+        std.sys.Fs.write_atomic(source, std.bytes.of_str("synthetic comic"))?
+        let imported: ImportResult = import_file(archive, source)?
+        let state: Inventory = load_inventory(archive)?
+        let json: str = render_inventory_json(state)
+        let round_trip: Inventory = std.json.decode<Inventory>(json)?
+        assert round_trip == state
+        assert json.contains(imported.relative_path)
+        assert !json.contains(root)
+        assert !json.contains(source)
+
+        let listing: str = render_library_list(state, false)
+        assert listing.contains(imported.relative_path)
+        assert !listing.contains(root)
+        let status: StatusOutput = status_output(state)
+        assert status.scan_state == "never_scanned"
+        assert status.local_artifacts == 1u64
+
+        let csv: str = export_csv(state)?
+        assert csv.contains("local_artifact")
+        assert csv.contains(imported.relative_path)
+        assert csv.contains("integrity_status")
+        assert csv.contains("publisher_md5")
+        assert csv.contains("local_only")
+        assert !csv.contains(root)
+        assert csv_cell("=SUM(1,1)")? == "\"'=SUM(1,1)\""
+    }
+}
+
+test "same-named imports with different content remain separate and unassociated" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-ambiguous")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let left_dir: str = std.path.join(root, "left")
+        let right_dir: str = std.path.join(root, "right")
+        std.sys.Fs.make_dir_all(left_dir)?
+        std.sys.Fs.make_dir_all(right_dir)?
+        let left: str = std.path.join(left_dir, "same.epub")
+        let right: str = std.path.join(right_dir, "same.epub")
+        std.sys.Fs.write_atomic(left, std.bytes.of_str("book one"))?
+        std.sys.Fs.write_atomic(right, std.bytes.of_str("book two"))?
+        let first: ImportResult = import_file(archive, left)?
+        let second: ImportResult = import_file(archive, right)?
+        assert first.relative_path != second.relative_path
+        let state: Inventory = load_inventory(archive)?
+        assert state.local_artifacts.len() == 2u64
+        assert state.local_artifacts[0].asset_id is .None
+        assert state.local_artifacts[1].asset_id is .None
+    }
+}

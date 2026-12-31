@@ -1,0 +1,167 @@
+namespace humbleblood
+
+const ACTION_ID_A: str = "70aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01"
+const ACTION_ID_B: str = "70bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb02"
+
+fn fixture_script(action_id: str) -> str {
+    let js: str = "var r=(0,x.createServerReference)(\""
+    js.push(action_id)
+    js.push("\",x.callServer,void 0,x.findSourceMapURL,\"getSignedUrlsForEntitlements\");")
+    js
+}
+
+fn fixture_reply(urls_json: str, expires: str) -> str {
+    let reply: str = "0:{\"a\":\"$@1\",\"q\":\"\",\"i\":false,\"b\":\"fakeBuildId\"}\n1:{\"ok\":true,\"data\":{\"signedUrls\":"
+    reply.push(urls_json)
+    reply.push(",\"expiresAt\":\"")
+    reply.push(expires)
+    reply.push("\"}}\n")
+    reply
+}
+
+fn fixture_signed_urls(filename: str, url: str) -> str {
+    let urls: str = "{\"fakebook\":{\"fakebook_ebook\":{\""
+    urls.push(filename)
+    urls.push("\":\"")
+    urls.push(url)
+    urls.push("\"}}}")
+    urls
+}
+
+fn signing_reply_error_is(text: str, expected: SigningError) -> bool {
+    let result: Result<SignedUrlReply, SigningError> = try { parse_signed_url_reply(text)? }
+    if result is .Err(error) { error == expected } else { false }
+}
+
+fn signing_select_error_is(reply: SignedUrlReply, target: SignTarget, expected: SigningError) -> bool {
+    let result: Result<str, SigningError> = try { select_signed_url(reply, target)? }
+    if result is .Err(error) { error == expected } else { false }
+}
+
+fn fixture_target(filename: str) -> SignTarget {
+    SignTarget { platform: "ebook", download_key: "fakebook_ebook", filename: filename.clone() }
+}
+
+test "action discovery accepts one unique id, duplicates, and rejects ambiguity or absence" {
+    let scripts: Vec<str> = Vec.new<str>()
+    scripts.push(fixture_script(ACTION_ID_A))
+    assert discover_signing_action(scripts)? == Option.Some(ACTION_ID_A)
+
+    let duplicated: Vec<str> = Vec.new<str>()
+    duplicated.push(fixture_script(ACTION_ID_A))
+    duplicated.push(fixture_script(ACTION_ID_A))
+    assert discover_signing_action(duplicated)? == Option.Some(ACTION_ID_A)
+
+    let ambiguous: Vec<str> = Vec.new<str>()
+    ambiguous.push(fixture_script(ACTION_ID_A))
+    ambiguous.push(fixture_script(ACTION_ID_B))
+    let ambiguous_result: Result<Option<str>, SigningError> = try { discover_signing_action(ambiguous)? }
+    assert ambiguous_result is .Err(.AmbiguousAction)
+
+    let other_name: Vec<str> = Vec.new<str>()
+    other_name.push("var a=(0,x.createServerReference)(\"70cccccccccccccccccccccccccccccccccccccccc03\",x.callServer,void 0,x.findSourceMapURL,\"recordDownload\");")
+    assert discover_signing_action(other_name)? == .None
+
+    let short_id: Vec<str> = Vec.new<str>()
+    short_id.push("var a=(0,x.createServerReference)(\"abc123\",x.callServer,void 0,x.findSourceMapURL,\"getSignedUrlsForEntitlements\");")
+    assert discover_signing_action(short_id)? == .None
+}
+
+test "signed URL reply parses the nested mapping and preserves expiry" {
+    let reply: SignedUrlReply = parse_signed_url_reply(fixture_reply(fixture_signed_urls("fakebook.epub", "https://cdn.humble.test/f1?t=aa"), "2027-01-02T03:04:05.000Z"))?
+    assert reply.groups.len() == 1u64
+    assert reply.groups[0].machine == "fakebook"
+    assert reply.groups[0].download_key == "fakebook_ebook"
+    assert reply.groups[0].files.len() == 1u64
+    assert reply.groups[0].files[0].filename == "fakebook.epub"
+    assert reply.groups[0].files[0].url == "https://cdn.humble.test/f1?t=aa"
+    assert reply.expires_at == Option.Some("2027-01-02T03:04:05.000Z")
+
+    let torrent_urls: str = "{\"fakebook\":{\"fakebook_ebook\":{\"fakebook.epub\":\"https://cdn.humble.test/f1\",\"fakebook.epub.torrent\":\"https://cdn.humble.test/t1\"}}}"
+    let without_torrents: SignedUrlReply = parse_signed_url_reply(fixture_reply(torrent_urls, "2027-01-02T03:04:05.000Z"))?
+    assert without_torrents.groups[0].files.len() == 1u64
+    assert without_torrents.groups[0].files[0].filename == "fakebook.epub"
+}
+
+test "signed URL reply fails closed on denial, ambiguity, and wrong shapes" {
+    assert signing_reply_error_is("0:{\"a\":\"x\"}\n1:{\"ok\":false,\"error\":\"Entitlement not found\"}\n", .Denied)
+    assert signing_reply_error_is("0:{\"a\":\"x\"}\n", .MalformedReply)
+    assert signing_reply_error_is("<html><body>not a reply</body></html>", .MalformedReply)
+
+    let conflicting: str = "1:{\"ok\":true,\"data\":{\"signedUrls\":{\"fakebook\":{\"fakebook_ebook\":{\"fakebook.epub\":\"https://cdn.humble.test/a\"}}},\"expiresAt\":\"2027-01-02T03:04:05Z\"}}\n"
+    conflicting.push("2:{\"ok\":true,\"data\":{\"signedUrls\":{\"fakebook\":{\"fakebook_ebook\":{\"fakebook.epub\":\"https://cdn.humble.test/b\"}}},\"expiresAt\":\"2027-01-02T03:04:05Z\"}}\n")
+    assert signing_reply_error_is(conflicting, .ConflictingReply)
+
+    let empty: str = "1:{\"ok\":true,\"data\":{\"signedUrls\":{},\"expiresAt\":\"2027-01-02T03:04:05Z\"}}\n"
+    assert signing_reply_error_is(empty, .EmptySignedUrls)
+
+    let wrong_depth: str = "1:{\"ok\":true,\"data\":{\"signedUrls\":{\"fakebook.epub\":\"https://cdn.humble.test/a\"},\"expiresAt\":\"2027-01-02T03:04:05Z\"}}\n"
+    assert signing_reply_error_is(wrong_depth, .InvalidMapping)
+
+    let bad_expiry: str = "1:{\"ok\":true,\"data\":{\"signedUrls\":{\"fakebook\":{\"fakebook_ebook\":{\"fakebook.epub\":\"https://cdn.humble.test/a\"}}},\"expiresAt\":\"not-a-date\"}}\n"
+    assert signing_reply_error_is(bad_expiry, .InvalidExpiry)
+}
+
+test "selection is exact in platform key and file with no fallback" {
+    let reply: SignedUrlReply = parse_signed_url_reply(fixture_reply(fixture_signed_urls("fakebook.epub", "https://cdn.humble.test/f1?t=aa"), "2027-01-02T03:04:05.000Z"))?
+    assert select_signed_url(reply, fixture_target("fakebook.epub"))? == "https://cdn.humble.test/f1?t=aa"
+
+    assert signing_select_error_is(reply, fixture_target("other.epub"), .UnknownFile)
+
+    let unkeyed: SignTarget = SignTarget { platform: "ebook", download_key: "fakebook", filename: "fakebook.epub" }
+    assert signing_select_error_is(reply, unkeyed, .InvalidMapping)
+
+    let ambiguous_files: Vec<SignedFile> = Vec.new<SignedFile>()
+    ambiguous_files.push(SignedFile { filename: "fakebook.epub", url: "https://cdn.humble.test/one" })
+    ambiguous_files.push(SignedFile { filename: "fakebook.epub", url: "https://cdn.humble.test/two" })
+    let ambiguous_groups: Vec<SignedGroup> = Vec.new<SignedGroup>()
+    ambiguous_groups.push(SignedGroup { machine: "fakebook", download_key: "fakebook_ebook", files: ambiguous_files })
+    let ambiguous_reply: SignedUrlReply = SignedUrlReply { groups: ambiguous_groups, expires_at: .None }
+    assert signing_select_error_is(ambiguous_reply, fixture_target("fakebook.epub"), .AmbiguousFile)
+}
+
+test "signing request carries the action and entitlement without fallbacks" {
+    let request: HttpRequest = signing_request(SigningCall { site_host: "humble.test", purchase_id: "purchase-1", entitlement_id: "entitlement-1", action_id: ACTION_ID_A.clone() })?
+    assert request.method == .Post
+    assert request.use_session
+    assert request.url == "https://humble.test/home/library/purchase-1"
+    assert request.body == Option.Some("[[\"entitlement-1\"]]")
+    let next_action: Option<str> = response_header(HttpResponse { status: 200u16, headers: request.headers, body: "" }, "next-action")
+    assert next_action == Option.Some(ACTION_ID_A)
+
+    let bad_action: Result<HttpRequest, SigningError> = try { signing_request(SigningCall { site_host: "humble.test", purchase_id: "purchase-1", entitlement_id: "entitlement-1", action_id: "short" })? }
+    assert bad_action is .Err(.InvalidActionId)
+    let bad_purchase: Result<HttpRequest, SigningError> = try { signing_request(SigningCall { site_host: "humble.test", purchase_id: "../evil", entitlement_id: "entitlement-1", action_id: ACTION_ID_A.clone() })? }
+    assert bad_purchase is .Err(.InvalidPurchase)
+}
+
+test "cache serves only unexpired replies and never falls back to another file" {
+    let reply: SignedUrlReply = parse_signed_url_reply(fixture_reply(fixture_signed_urls("fakebook.epub", "https://cdn.humble.test/f1?t=aa"), "2027-01-02T03:04:05.000Z"))?
+    let cache: SigningCache = new_signing_cache()
+    signing_cache_put(mut cache, "entitlement-1", reply)
+
+    let early: u64 = 1798859045u64 - 3600u64
+    assert signing_cache_url(cache, "entitlement-1", fixture_target("fakebook.epub"), early)? == Option.Some("https://cdn.humble.test/f1?t=aa")
+    let near_expiry: u64 = 1798859045u64 - 60u64
+    assert signing_cache_url(cache, "entitlement-1", fixture_target("fakebook.epub"), near_expiry)? is .None
+    assert signing_cache_url(cache, "entitlement-2", fixture_target("fakebook.epub"), early)? is .None
+
+    let missing_file: Result<Option<str>, SigningError> = try { signing_cache_url(cache, "entitlement-1", fixture_target("other.epub"), early)? }
+    assert missing_file is .Err(.UnknownFile)
+
+    signing_cache_clear(mut cache)
+    assert signing_cache_url(cache, "entitlement-1", fixture_target("fakebook.epub"), early)? is .None
+
+    let expired: SignedUrlReply = parse_signed_url_reply(fixture_reply(fixture_signed_urls("fakebook.epub", "https://cdn.humble.test/f2"), "2020-01-01T00:00:00Z"))?
+    let fresh_cache: SigningCache = new_signing_cache()
+    signing_cache_put(mut fresh_cache, "entitlement-3", expired)
+    assert signing_cache_url(fresh_cache, "entitlement-3", fixture_target("fakebook.epub"), 1798859045u64)? is .None
+}
+
+test "RFC3339 timestamps convert to epoch seconds with offsets" {
+    assert rfc3339_epoch_seconds("2027-01-02T03:04:05.000Z") == Option.Some(1798859045u64)
+    assert rfc3339_epoch_seconds("2027-01-02T05:04:05+02:00") == Option.Some(1798859045u64)
+    assert rfc3339_epoch_seconds("2027-01-02T01:04:05-02:00") == Option.Some(1798859045u64)
+    assert rfc3339_epoch_seconds("2027-01-02T03:04:05") is .None
+    assert rfc3339_epoch_seconds("not-a-date") is .None
+}

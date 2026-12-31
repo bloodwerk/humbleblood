@@ -1,0 +1,65 @@
+namespace humbleblood
+
+test "CLI parses init and status and rejects unknown options" {
+    let init: Cli = cli.parse_versioned<Cli>("humbleblood", VERSION, ["init"])?
+    assert init.command is Subcommand.Init
+    let status: Cli = cli.parse_versioned<Cli>("humbleblood", VERSION, ["--json", "status"])?
+    assert status.command is Subcommand.Status
+    assert status.global.json
+    let imported: Cli = cli.parse_versioned<Cli>("humbleblood", VERSION, ["import", "/tmp/book.epub"])?
+    assert imported.command is Subcommand.Import { path } && path == "/tmp/book.epub"
+    let verified: Cli = cli.parse_versioned<Cli>("humbleblood", VERSION, ["verify"])?
+    assert verified.command is Subcommand.Verify
+    let listed: Cli = cli.parse_versioned<Cli>("humbleblood", VERSION, ["library", "list"])?
+    assert listed.command is Subcommand.Library { command: .List }
+    let exported: Cli = cli.parse_versioned<Cli>("humbleblood", VERSION, ["export", "--format", "csv"])?
+    assert exported.command is Subcommand.Export { format } && format == "csv"
+    let backup: Cli = cli.parse_versioned<Cli>("humbleblood", VERSION, ["backup", "--dry-run", "--format", "epub,pdf"])?
+    assert backup.command is Subcommand.Backup { dry_run, formats } && dry_run && formats == Option.Some("epub,pdf")
+    let rejected: bool = try {
+        let _ = cli.parse_versioned<Cli>("humbleblood", VERSION, ["--unknown", "status"])?
+        false
+    } catch { cli.Usage { .. } => true }
+    assert rejected
+}
+
+test "path precedence is CLI then environment then config then default" {
+    assert selected_path(.Some("~/from-cli"), .Some("/env"), "/config", "/home/test")? == "/home/test/from-cli"
+    assert selected_path(.None, .Some("~/from-env"), "/config", "/home/test")? == "/home/test/from-env"
+    assert selected_path(.None, .None, "~/from-config", "/home/test")? == "/home/test/from-config"
+}
+
+test "default config path honors XDG and rejects a relative XDG home" {
+    assert config_path("/home/test", .Some("/state/config"))? == "/state/config/humbleblood/config.toml"
+    assert config_path("/home/test", .None)? == "/home/test/.config/humbleblood/config.toml"
+    let rejected: bool = try { let _ = config_path("/home/test", .Some("relative"))?; false } catch { Fault.ConfigHomeNotAbsolute => true, Fault.HomeUnavailable => false, Fault.EmptyPath => false, Fault.ArchiveNotDirectory => false, Fault.InvalidExportFormat => false, Fault.UnsupportedImportFormat => false, Fault.InvalidBackupFilter => false, Fault.LiveOperationDisabled => false }
+    assert rejected
+}
+
+test "TOML archive path reads a string and refuses the wrong type" {
+    assert archive_path_from_text("[archive]\npath = \"/tmp/books\"\n", "/default")? == "/tmp/books"
+    assert archive_path_from_text("[network]\nlive_enabled = false\n", "/default")? == "/default"
+    let rejected: bool = try { let _ = archive_path_from_text("[archive]\npath = 7\n", "/default")?; false } catch { toml.Error { .. } => true }
+    assert rejected
+}
+
+test "init creates a private archive and never overwrites an existing config" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-init")?
+        let root: str = std.r#test.TempDir.path(dir)
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let config: str = std.path.join(std.path.join(root, "config"), "config.toml")
+        assert create_default_config(config)?
+        assert std.sys.Fs.read_text(config)? == DEFAULT_CONFIG
+        std.sys.Fs.write(config, std.bytes.of_str("custom config"))?
+        assert !create_default_config(config)?
+        assert std.sys.Fs.read_text(config)? == "custom config"
+        let archive: str = std.path.join(root, "books")
+        assert ensure_archive_dir(archive)?
+        assert !ensure_archive_dir(archive)?
+        let meta: std.sys.Stat = std.sys.Fs.stat(archive)?
+        assert meta.mode & 511u16 == 448u16
+        assert !inventory_has_scan(archive)?
+        assert !std.sys.Fs.exists(std.path.join(archive, ".humbleblood"))?
+    }
+}

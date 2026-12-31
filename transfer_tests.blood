@@ -1,0 +1,389 @@
+namespace humbleblood
+
+priv fn transfer_test_payload() -> std.bytes.Bytes {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64)
+    payload.push_byte(0x50u8)
+    payload.push_byte(0x4bu8)
+    payload.push_byte(3u8)
+    payload.push_byte(4u8)
+    payload.push_str("synthetic ebook payload")
+    payload
+}
+
+priv fn transfer_test_prefix(payload: std.bytes.Bytes, length: u64) -> std.bytes.Bytes {
+    let prefix: std.bytes.Bytes = std.bytes.Bytes.with_capacity(length)
+    prefix.push_bytes(payload.view_of()[0u64..length])
+    prefix
+}
+
+priv fn transfer_test_spec(move asset_id: str, move relative_path: str, size: Option<u64>, move publisher_md5: Option<str>) -> TransferSpec {
+    TransferSpec { asset_id, relative_path, format: "epub", expected_size: size, publisher_md5 }
+}
+
+priv fn transfer_test_checkpoint(spec: view TransferSpec) -> TransferCheckpoint fails { TransferError } {
+    new_transfer_checkpoint(spec, normalized_publisher_md5(spec.publisher_md5.clone())?)
+}
+
+priv fn transfer_test_response(status: u16, move headers: Vec<HttpHeader>, exit: std.sys.Exit, timed_out: bool) -> HttpFileResponse {
+    HttpFileResponse { status: Option.Some(status), headers, curl_exit: exit, timed_out }
+}
+
+priv fn transfer_test_headers(move content_length: str, move etag: str) -> Vec<HttpHeader> {
+    let headers: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    headers.push(HttpHeader { name: "Content-Length", value: content_length })
+    headers.push(HttpHeader { name: "ETag", value: etag })
+    headers.push(HttpHeader { name: "Accept-Ranges", value: "bytes" })
+    headers
+}
+
+test "partial reconciliation validates the prefix, truncates uncheckpointed bytes and discards tampering" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("humbleblood-transfer-partial")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root: str = std.r#test.TempDir.path(temp)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let payload: std.bytes.Bytes = transfer_test_payload()
+        let prefix: std.bytes.Bytes = transfer_test_prefix(payload, 8u64)
+        let spec: TransferSpec = transfer_test_spec("resume-asset", "books/resume.epub", Option.Some(payload.len()), .None)
+        let paths: TransferPaths = transfer_paths(archive, spec)?
+        let checkpoint: TransferCheckpoint = transfer_test_checkpoint(spec)?
+        checkpoint.state = .Interrupted
+        checkpoint.total_size = Option.Some(payload.len())
+        checkpoint.bytes_present = prefix.len()
+        checkpoint.partial_sha256 = Option.Some(std.enc.hex_str(std.crypto.sha256(prefix.view_of())))
+        checkpoint.validator_kind = Option.Some(.ETag)
+        checkpoint.validator = Option.Some("\"v1\"")
+        let with_extra: std.bytes.Bytes = std.bytes.Bytes.new()
+        with_extra.push_bytes(prefix.view_of())
+        with_extra.push_str("uncheckpointed")
+        std.sys.Fs.write_atomic(paths.part, with_extra.view_of())?
+        transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+
+        transfer_reconcile_partial(paths, mut checkpoint)?
+        assert checkpoint.state == .Interrupted
+        assert std.sys.Fs.stat(paths.part)?.len == prefix.len()
+
+        std.sys.Fs.write_atomic(paths.part, std.bytes.of_str("tampered"))?
+        transfer_reconcile_partial(paths, mut checkpoint)?
+        assert checkpoint.state == .Planned
+        assert checkpoint.bytes_present == 0u64
+        assert !std.sys.Fs.exists(paths.part)?
+    }
+}
+
+
+test "a crash before checkpointing transfer bytes discards unjournaled files safely" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("humbleblood-transfer-crash")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root: str = std.r#test.TempDir.path(temp)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let payload: std.bytes.Bytes = transfer_test_payload()
+        let spec: TransferSpec = transfer_test_spec("crash-before-checkpoint", "books/crash.epub", Option.Some(payload.len()), .None)
+        let paths: TransferPaths = transfer_paths(archive, spec)?
+        std.sys.Fs.write_atomic(paths.part, payload.view_of())?
+        std.sys.Fs.write_atomic(paths.segment, payload.view_of())?
+        let checkpoint: TransferCheckpoint = transfer_test_checkpoint(spec)?
+        checkpoint.state = .Transferring
+        transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+
+        transfer_reconcile_partial(paths, mut checkpoint)?
+        assert checkpoint.state == .Planned
+        assert !std.sys.Fs.exists(paths.part)?
+        assert std.sys.Fs.exists(paths.segment)?
+        transfer_create_private_file(paths.segment)?
+        assert std.sys.Fs.stat(paths.segment)?.len == 0u64
+    }
+}
+test "full response commits only after publisher MD5 and format checks" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("humbleblood-transfer-full")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root: str = std.r#test.TempDir.path(temp)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let payload: std.bytes.Bytes = transfer_test_payload()
+        let source: str = std.path.join(root, "source.epub")
+        std.sys.Fs.write_atomic(source, payload.view_of())?
+        let md5: str = transfer_md5sum(source)?
+        let spec: TransferSpec = transfer_test_spec("fresh-asset", "books/fresh.epub", Option.Some(payload.len()), Option.Some(md5.clone()))
+        let paths: TransferPaths = transfer_paths(archive, spec)?
+        std.sys.Fs.write_atomic(paths.segment, payload.view_of())?
+        let checkpoint: TransferCheckpoint = transfer_test_checkpoint(spec)?
+        checkpoint.state = .Transferring
+        let response: HttpFileResponse = transfer_test_response(200u16, transfer_test_headers(std.text.show(payload.len()), "\"fresh-v1\""), .Code { code: 0u8 }, false)
+
+        let outcome: TransferOutcome = transfer_handle_200(archive, spec, paths, mut checkpoint, response, payload.len())?
+        assert outcome is .Committed { size_bytes: size, integrity_status: .PublisherVerified, .. } && size == payload.len()
+        assert std.sys.Fs.exists(paths.target)?
+        let inventory: Inventory = load_inventory(archive)?
+        assert inventory.local_artifacts.len() == 1u64
+        assert inventory.local_artifacts[0].publisher_md5 == Option.Some(md5)
+        assert inventory.local_artifacts[0].integrity_status == .PublisherVerified
+        assert checkpoint.state == .Committed
+    }
+}
+
+
+test "publisher verification upgrades an existing local artifact without duplicating it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("humbleblood-transfer-promote")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root: str = std.r#test.TempDir.path(temp)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let payload: std.bytes.Bytes = transfer_test_payload()
+        let target: str = std.path.join(archive, "books/promote.epub")
+        std.sys.Fs.make_dir_all(std.path.parent(target)?)?
+        std.sys.Fs.write_atomic(target, payload.view_of())?
+        let digest: FileDigest = hash_regular_file(target)?
+        let md5: str = transfer_md5sum(target)?
+        let spec: TransferSpec = transfer_test_spec("promote-asset", "books/promote.epub", Option.Some(digest.size_bytes), Option.Some(md5.clone()))
+        let artifact_id: str = "download:${stable_id_suffix(spec.asset_id)}:${digest.sha256}"
+        let local: LocalArtifact = LocalArtifact {
+            artifact_id: artifact_id.clone(),
+            asset_id: Option.Some(spec.asset_id.clone()),
+            relative_path: spec.relative_path.clone(),
+            format: spec.format.clone(),
+            size_bytes: digest.size_bytes,
+            sha256: digest.sha256.clone(),
+            verification_status: .LocalOnly,
+            publisher_md5: .None,
+            integrity_status: .LocalOnly,
+        }
+        let state: Inventory = load_inventory(archive)?
+        let updated: Inventory = inventory_add_local_artifact(move state, local)?
+        save_inventory(archive, updated)?
+        let checkpoint: TransferCheckpoint = transfer_test_checkpoint(spec)?
+
+        transfer_add_inventory_artifact(archive, spec, checkpoint, digest, .PublisherVerified, Option.Some(artifact_id))?
+        let verified: Inventory = load_inventory(archive)?
+        assert verified.local_artifacts.len() == 1u64
+        assert verified.local_artifacts[0].publisher_md5 == Option.Some(md5)
+        assert verified.local_artifacts[0].integrity_status == .PublisherVerified
+    }
+}
+test "206 resumes a validated prefix and rejects a changed validator" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("humbleblood-transfer-range")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root: str = std.r#test.TempDir.path(temp)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let payload: std.bytes.Bytes = transfer_test_payload()
+        let prefix: std.bytes.Bytes = transfer_test_prefix(payload, 8u64)
+        let tail: std.bytes.Bytes = std.bytes.Bytes.new()
+        tail.push_bytes(payload.view_of()[prefix.len()..payload.len()])
+        let spec: TransferSpec = transfer_test_spec("range-asset", "books/range.epub", Option.Some(payload.len()), .None)
+        let paths: TransferPaths = transfer_paths(archive, spec)?
+        std.sys.Fs.write_atomic(paths.part, prefix.view_of())?
+        std.sys.Fs.write_atomic(paths.segment, tail.view_of())?
+        let checkpoint: TransferCheckpoint = transfer_test_checkpoint(spec)?
+        checkpoint.state = .Interrupted
+        checkpoint.total_size = Option.Some(payload.len())
+        checkpoint.bytes_present = prefix.len()
+        checkpoint.partial_sha256 = Option.Some(std.enc.hex_str(std.crypto.sha256(prefix.view_of())))
+        checkpoint.validator_kind = Option.Some(.ETag)
+        checkpoint.validator = Option.Some("\"range-v1\"")
+        let headers: Vec<HttpHeader> = Vec.new<HttpHeader>()
+        headers.push(HttpHeader { name: "Content-Range", value: "bytes ${prefix.len()}-${payload.len() - 1u64}/${payload.len()}" })
+        headers.push(HttpHeader { name: "Content-Length", value: std.text.show(tail.len()) })
+        headers.push(HttpHeader { name: "ETag", value: "\"range-v1\"" })
+        headers.push(HttpHeader { name: "Content-Encoding", value: "identity" })
+        let response: HttpFileResponse = transfer_test_response(206u16, headers, .Code { code: 0u8 }, false)
+
+        let outcome: TransferOutcome = transfer_handle_206(archive, spec, paths, mut checkpoint, response, tail.len())?
+        assert outcome is .Committed { size_bytes: size, .. } && size == payload.len()
+        assert std.sys.Fs.stat(paths.target)?.len == payload.len()
+
+        let bad_spec: TransferSpec = transfer_test_spec("range-mismatch", "books/mismatch.epub", Option.Some(payload.len()), .None)
+        let bad_paths: TransferPaths = transfer_paths(archive, bad_spec)?
+        std.sys.Fs.write_atomic(bad_paths.part, prefix.view_of())?
+        std.sys.Fs.write_atomic(bad_paths.segment, tail.view_of())?
+        let bad_checkpoint: TransferCheckpoint = transfer_test_checkpoint(bad_spec)?
+        bad_checkpoint.state = .Interrupted
+        bad_checkpoint.total_size = Option.Some(payload.len())
+        bad_checkpoint.bytes_present = prefix.len()
+        bad_checkpoint.partial_sha256 = Option.Some(std.enc.hex_str(std.crypto.sha256(prefix.view_of())))
+        bad_checkpoint.validator_kind = Option.Some(.ETag)
+        bad_checkpoint.validator = Option.Some("\"old-v1\"")
+        let bad_headers: Vec<HttpHeader> = Vec.new<HttpHeader>()
+        bad_headers.push(HttpHeader { name: "Content-Range", value: "bytes ${prefix.len()}-${payload.len() - 1u64}/${payload.len()}" })
+        bad_headers.push(HttpHeader { name: "ETag", value: "\"new-v2\"" })
+        let bad_response: HttpFileResponse = transfer_test_response(206u16, bad_headers, .Code { code: 0u8 }, false)
+        let rejected: bool = try { transfer_handle_206(archive, bad_spec, bad_paths, mut bad_checkpoint, bad_response, tail.len())?; false } catch { TransferError.RangeMismatch => true, error => fail error }
+        assert rejected
+        assert std.sys.Fs.stat(bad_paths.part)?.len == prefix.len()
+        assert !std.sys.Fs.exists(bad_paths.segment)?
+    }
+}
+
+test "full 200 fallback after a validator change replaces the old partial" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("humbleblood-transfer-fallback")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root: str = std.r#test.TempDir.path(temp)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let payload: std.bytes.Bytes = transfer_test_payload()
+        let prefix: std.bytes.Bytes = transfer_test_prefix(payload, 8u64)
+        let spec: TransferSpec = transfer_test_spec("fallback-asset", "books/fallback.epub", Option.Some(payload.len()), .None)
+        let paths: TransferPaths = transfer_paths(archive, spec)?
+        std.sys.Fs.write_atomic(paths.part, prefix.view_of())?
+        std.sys.Fs.write_atomic(paths.segment, payload.view_of())?
+        let checkpoint: TransferCheckpoint = transfer_test_checkpoint(spec)?
+        checkpoint.state = .Transferring
+        checkpoint.bytes_present = prefix.len()
+        checkpoint.partial_sha256 = Option.Some(std.enc.hex_str(std.crypto.sha256(prefix.view_of())))
+        checkpoint.validator_kind = Option.Some(.ETag)
+        checkpoint.validator = Option.Some("\"old-v1\"")
+        checkpoint.total_size = Option.Some(payload.len())
+        let response: HttpFileResponse = transfer_test_response(200u16, transfer_test_headers(std.text.show(payload.len()), "\"new-v2\""), .Code { code: 0u8 }, false)
+
+        let outcome: TransferOutcome = transfer_handle_200(archive, spec, paths, mut checkpoint, response, payload.len())?
+        assert outcome is .Committed { size_bytes: size, .. } && size == payload.len()
+        assert std.sys.Fs.stat(paths.target)?.len == payload.len()
+    }
+}
+
+test "size and format signature mismatches are quarantined before destination commit" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("humbleblood-transfer-gates")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root: str = std.r#test.TempDir.path(temp)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let payload: std.bytes.Bytes = transfer_test_payload()
+        let size_spec: TransferSpec = transfer_test_spec("bad-size", "books/bad-size.epub", Option.Some(payload.len() + 1u64), .None)
+        let size_paths: TransferPaths = transfer_paths(archive, size_spec)?
+        std.sys.Fs.write_atomic(size_paths.segment, payload.view_of())?
+        let size_checkpoint: TransferCheckpoint = transfer_test_checkpoint(size_spec)?
+        size_checkpoint.state = .Transferring
+        let size_response: HttpFileResponse = transfer_test_response(200u16, transfer_test_headers(std.text.show(payload.len()), "\"size-v1\""), .Code { code: 0u8 }, false)
+        let size_result: TransferOutcome = transfer_handle_200(archive, size_spec, size_paths, mut size_checkpoint, size_response, payload.len())?
+        assert size_result == .IntegrityFailed
+        assert !std.sys.Fs.exists(size_paths.target)?
+        assert std.sys.Fs.exists(std.path.join(size_paths.private_dir, "mismatch"))?
+
+        let invalid_bytes: Vec<u8> = std.bytes.of_str("not a zip")
+        let invalid: std.bytes.Bytes = std.bytes.Bytes.from_vec(move invalid_bytes)
+        let format_spec: TransferSpec = transfer_test_spec("bad-format", "books/bad-format.epub", Option.Some(invalid.len()), .None)
+        let format_paths: TransferPaths = transfer_paths(archive, format_spec)?
+        std.sys.Fs.write_atomic(format_paths.segment, invalid.view_of())?
+        let format_checkpoint: TransferCheckpoint = transfer_test_checkpoint(format_spec)?
+        format_checkpoint.state = .Transferring
+        let format_response: HttpFileResponse = transfer_test_response(200u16, transfer_test_headers(std.text.show(invalid.len()), "\"format-v1\""), .Code { code: 0u8 }, false)
+        let format_result: TransferOutcome = transfer_handle_200(archive, format_spec, format_paths, mut format_checkpoint, format_response, invalid.len())?
+        assert format_result == .IntegrityFailed
+        assert !std.sys.Fs.exists(format_paths.target)?
+        assert std.sys.Fs.exists(std.path.join(format_paths.private_dir, "mismatch"))?
+    }
+}
+
+test "cancelled full response preserves only a validator-backed partial and 416 can finish it" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("humbleblood-transfer-cancel")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root: str = std.r#test.TempDir.path(temp)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let payload: std.bytes.Bytes = transfer_test_payload()
+        let prefix: std.bytes.Bytes = transfer_test_prefix(payload, 8u64)
+        let spec: TransferSpec = transfer_test_spec("cancel-asset", "books/cancel.epub", Option.Some(payload.len()), .None)
+        let paths: TransferPaths = transfer_paths(archive, spec)?
+        std.sys.Fs.write_atomic(paths.segment, prefix.view_of())?
+        let checkpoint: TransferCheckpoint = transfer_test_checkpoint(spec)?
+        checkpoint.state = .Transferring
+        let cancelled: HttpFileResponse = transfer_test_response(200u16, transfer_test_headers(std.text.show(payload.len()), "\"cancel-v1\""), .Signal { number: 15u8 }, true)
+        let interrupted: TransferOutcome = transfer_handle_200(archive, spec, paths, mut checkpoint, cancelled, prefix.len())?
+        assert interrupted is .Interrupted { bytes_present: count } && count == prefix.len()
+
+        std.sys.Fs.write_atomic(paths.part, payload.view_of())?
+        checkpoint.bytes_present = payload.len()
+        checkpoint.partial_sha256 = Option.Some(std.enc.hex_str(std.crypto.sha256(payload.view_of())))
+        checkpoint.total_size = Option.Some(payload.len())
+        let headers: Vec<HttpHeader> = Vec.new<HttpHeader>()
+        headers.push(HttpHeader { name: "ETag", value: "\"cancel-v1\"" })
+        let complete_416: HttpFileResponse = transfer_test_response(416u16, headers, .Code { code: 0u8 }, false)
+        let completed: TransferOutcome = transfer_handle_416(archive, spec, paths, mut checkpoint, complete_416)?
+        assert completed is .Committed { size_bytes: size, .. } && size == payload.len()
+        assert std.sys.Fs.exists(paths.target)?
+    }
+}
+
+
+test "simulated disk exhaustion during a range append preserves the validated prefix" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/archive")?
+        std.sys.Fs.write("/archive/part", [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])?
+        std.sys.Fs.write("/archive/segment", [9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 16u64 })
+        let failed: bool = try { transfer_append_file("/archive/part", "/archive/segment")?; false } catch { std.sys.IoError { .. } => true }
+        assert failed
+        assert std.sys.Fs.stat("/archive/part")?.len == 8u64
+        assert std.sys.Fs.stat("/archive/segment")?.len == 8u64
+    }
+}
+test "integrity failures are quarantined and verifying journal entries reconcile after rename" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("humbleblood-transfer-recovery")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root: str = std.r#test.TempDir.path(temp)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let payload: std.bytes.Bytes = transfer_test_payload()
+        let bad_spec: TransferSpec = transfer_test_spec("bad-md5", "books/bad.epub", Option.Some(payload.len()), Option.Some("00000000000000000000000000000000"))
+        let bad_paths: TransferPaths = transfer_paths(archive, bad_spec)?
+        std.sys.Fs.write_atomic(bad_paths.segment, payload.view_of())?
+        let bad_checkpoint: TransferCheckpoint = transfer_test_checkpoint(bad_spec)?
+        bad_checkpoint.state = .Transferring
+        let bad_response: HttpFileResponse = transfer_test_response(200u16, transfer_test_headers(std.text.show(payload.len()), "\"bad-v1\""), .Code { code: 0u8 }, false)
+        let failed: TransferOutcome = transfer_handle_200(archive, bad_spec, bad_paths, mut bad_checkpoint, bad_response, payload.len())?
+        assert failed == .IntegrityFailed
+        assert bad_checkpoint.state == .IntegrityFailed
+        assert !std.sys.Fs.exists(bad_paths.target)?
+        assert std.sys.Fs.exists(std.path.join(bad_paths.private_dir, "mismatch"))?
+        assert load_inventory(archive)?.local_artifacts.is_empty()
+
+        let recovery_spec: TransferSpec = transfer_test_spec("recovery-asset", "books/recovery.epub", Option.Some(payload.len()), .None)
+        let recovery_paths: TransferPaths = transfer_paths(archive, recovery_spec)?
+        std.sys.Fs.write_atomic(recovery_paths.target, payload.view_of())?
+        let recovery_checkpoint: TransferCheckpoint = transfer_test_checkpoint(recovery_spec)?
+        let digest: FileDigest = hash_regular_file(recovery_paths.target)?
+        recovery_checkpoint.state = .Verifying
+        recovery_checkpoint.bytes_present = digest.size_bytes
+        recovery_checkpoint.partial_sha256 = Option.Some(digest.sha256.clone())
+        recovery_checkpoint.final_sha256 = Option.Some(digest.sha256)
+        recovery_checkpoint.total_size = Option.Some(payload.len())
+        transfer_save_checkpoint(recovery_paths.checkpoint, recovery_checkpoint)?
+        let reconciled: TransferOutcome = transfer_reconcile_commit(archive, recovery_spec, recovery_paths, mut recovery_checkpoint)?
+        assert reconciled is .Committed { size_bytes: size, .. } && size == payload.len()
+        assert load_inventory(archive)?.local_artifacts.len() == 1u64
+        assert recovery_checkpoint.state == .Committed
+
+        recovery_checkpoint.state = .Verifying
+        transfer_save_checkpoint(recovery_paths.checkpoint, recovery_checkpoint)?
+        let recovered_inventory: TransferOutcome = transfer_reconcile_commit(archive, recovery_spec, recovery_paths, mut recovery_checkpoint)?
+        assert recovered_inventory is .Committed { size_bytes: size, .. } && size == payload.len()
+        assert load_inventory(archive)?.local_artifacts.len() == 1u64
+
+
+        let before_rename_spec: TransferSpec = transfer_test_spec("before-rename", "books/before-rename.epub", Option.Some(payload.len()), .None)
+        let before_rename_paths: TransferPaths = transfer_paths(archive, before_rename_spec)?
+        std.sys.Fs.write_atomic(before_rename_paths.part, payload.view_of())?
+        let before_rename_checkpoint: TransferCheckpoint = transfer_test_checkpoint(before_rename_spec)?
+        let before_rename_digest: FileDigest = hash_regular_file(before_rename_paths.part)?
+        before_rename_checkpoint.state = .Verifying
+        before_rename_checkpoint.bytes_present = before_rename_digest.size_bytes
+        before_rename_checkpoint.partial_sha256 = Option.Some(before_rename_digest.sha256.clone())
+        before_rename_checkpoint.final_sha256 = Option.Some(before_rename_digest.sha256)
+        before_rename_checkpoint.total_size = Option.Some(payload.len())
+        transfer_save_checkpoint(before_rename_paths.checkpoint, before_rename_checkpoint)?
+        let recovered_part: TransferOutcome = transfer_reconcile_commit(archive, before_rename_spec, before_rename_paths, mut before_rename_checkpoint)?
+        assert recovered_part is .Committed { size_bytes: size, .. } && size == payload.len()
+        assert std.sys.Fs.exists(before_rename_paths.target)?
+        assert load_inventory(archive)?.local_artifacts.len() == 2u64
+    }
+}

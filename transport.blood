@@ -1,0 +1,443 @@
+namespace humbleblood
+
+const MAX_HTTP_URL_BYTES: u64 = 8192u64
+const MAX_HTTP_HEADERS: u64 = 64u64
+const MAX_HTTP_HEADER_BYTES: u64 = 16384u64
+const MAX_HTTP_BODY_BYTES: u64 = 1048576u64
+const DEFAULT_HTTP_RESPONSE_BYTES: u64 = 8388608u64
+const DEFAULT_MIN_REQUEST_INTERVAL_NS: u64 = 10000000000u64
+
+@derive(std.Eq, Copy)
+pub enum HttpMethod {
+    Get,
+    Post,
+}
+
+@derive(std.Eq)
+pub struct HttpHeader {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct HttpRequest {
+    pub method: HttpMethod,
+    pub url: str,
+    pub headers: Vec<HttpHeader>,
+    pub body: Option<str>,
+    pub use_session: bool,
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<HttpHeader>,
+    pub body: str,
+}
+
+priv struct HttpFileResponse {
+    status: Option<u16>,
+    headers: Vec<HttpHeader>,
+    curl_exit: std.sys.Exit,
+    timed_out: bool,
+}
+
+@derive(std.Eq, Copy)
+pub enum HttpDisposition {
+    Success,
+    Redirect,
+    LoginRedirect,
+    AuthenticationRequired,
+    AccessDenied,
+    RateLimited,
+    TransientFailure,
+    ClientFailure,
+}
+
+@derive(std.Eq, Copy)
+pub enum TransportError {
+    InvalidRequest,
+    InvalidUrl,
+    UnapprovedHost,
+    SessionHostMismatch,
+    MissingSession,
+    MalformedResponse,
+    MalformedStatus,
+    CurlUnavailable,
+    CurlFailed,
+    ResponseTooLarge,
+    Timeout,
+}
+
+pub struct TransportPolicy {
+    pub allowed_https_hosts: Vec<str>,
+    pub session_host: Option<str>,
+    pub allow_loopback_http: bool,
+    pub connect_timeout_seconds: u64,
+    pub request_timeout_seconds: u64,
+    pub max_response_bytes: u64,
+    pub min_interval_ns: u64,
+}
+
+pub struct CurlTransport {
+    policy: TransportPolicy,
+    last_started_ns: Option<u64>,
+}
+
+pub struct FakeTransport {
+    expected_method: HttpMethod,
+    expected_url: str,
+    response: HttpResponse,
+}
+
+priv fn http_token_byte(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '!' || byte == '#' || byte == '$' || byte == '%' || byte == '&' || byte == '\'' || byte == '*' || byte == '+' || byte == '-' || byte == '.' || byte == '^' || byte == '_' || byte == '`' || byte == '|' || byte == '~'
+}
+
+priv fn safe_header(header: view HttpHeader) -> bool {
+    if header.name.is_empty() || header.name.len() + header.value.len() > MAX_HTTP_HEADER_BYTES { return false }
+    for i in 0u64..header.name.len() { if !http_token_byte(header.name.byte(i)) { return false } }
+    let name: str = std.text.ascii_lower_str(header.name)
+    if name == "cookie" || name == "host" || name == "content-length" || name == "transfer-encoding" || name == "proxy-authorization" || name == "expect" { return false }
+    for i in 0u64..header.value.len() {
+        let byte: u8 = header.value.byte(i)
+        if byte < 32u8 || byte > 126u8 { return false }
+    }
+    true
+}
+
+priv fn host_is_allowed(hosts: [str], host: str) -> bool {
+    let normalized: str = std.text.ascii_lower_str(host)
+    for allowed in hosts { if std.text.ascii_lower_str(allowed) == normalized { return true } }
+    false
+}
+
+priv fn validate_request(request: view HttpRequest, policy: view TransportPolicy, session: Option<view SessionCookie>) fails { TransportError } {
+    if request.url.is_empty() || request.url.len() > MAX_HTTP_URL_BYTES || request.headers.len() > MAX_HTTP_HEADERS || policy.max_response_bytes == 0u64 || policy.max_response_bytes > DEFAULT_HTTP_RESPONSE_BYTES || policy.connect_timeout_seconds == 0u64 || policy.connect_timeout_seconds > 60u64 || policy.request_timeout_seconds < policy.connect_timeout_seconds || policy.request_timeout_seconds > 300u64 { fail TransportError.InvalidRequest }
+    for i in 0u64..request.url.len() {
+        let byte: u8 = request.url.byte(i)
+        if byte <= 32u8 || byte == 127u8 || byte == '\\' { fail TransportError.InvalidUrl }
+    }
+    if request.body is .Some(body) {
+        if body.len() > MAX_HTTP_BODY_BYTES { fail TransportError.InvalidRequest }
+        for i in 0u64..body.len() {
+            let byte: u8 = body.byte(i)
+            if byte < 32u8 || byte == 127u8 { fail TransportError.InvalidRequest }
+        }
+    }
+    for header in request.headers { if !safe_header(header) { fail TransportError.InvalidRequest } }
+    let parsed: std.url.Url = try { std.url.parse(request.url)? } catch { std.Malformed { .. } => fail TransportError.InvalidUrl }
+    if !parsed.userinfo.is_empty() || parsed.fragment is .Some(_) { fail TransportError.InvalidUrl }
+    if parsed.scheme == "https" {
+        if !host_is_allowed(policy.allowed_https_hosts.view_of(), parsed.host) || parsed.port is .Some(_) { fail TransportError.UnapprovedHost }
+    } else if parsed.scheme == "http" {
+        if !policy.allow_loopback_http || parsed.host != "127.0.0.1" || parsed.port is .None { fail TransportError.UnapprovedHost }
+    } else {
+        fail TransportError.InvalidUrl
+    }
+    if request.use_session {
+        let .Some(cookie) = session else { fail TransportError.MissingSession }
+        let .Some(session_host) = policy.session_host else { fail TransportError.SessionHostMismatch }
+        if parsed.scheme != "https" && !(policy.allow_loopback_http && parsed.host == "127.0.0.1") { fail TransportError.SessionHostMismatch }
+        if std.text.ascii_lower_str(session_host) != std.text.ascii_lower_str(parsed.host) { fail TransportError.SessionHostMismatch }
+        if cookie.name.is_empty() || cookie.value.is_empty() { fail TransportError.MissingSession }
+    }
+}
+
+priv fn default_transport_policy() -> TransportPolicy {
+    TransportPolicy {
+        allowed_https_hosts: Vec.new<str>(),
+        session_host: Option.None,
+        allow_loopback_http: false,
+        connect_timeout_seconds: 15u64,
+        request_timeout_seconds: 60u64,
+        max_response_bytes: DEFAULT_HTTP_RESPONSE_BYTES,
+        min_interval_ns: DEFAULT_MIN_REQUEST_INTERVAL_NS,
+    }
+}
+
+priv fn new_curl_transport(move policy: TransportPolicy) -> CurlTransport {
+    CurlTransport { policy, last_started_ns: .None }
+}
+
+priv fn fake_transport(method: HttpMethod, move url: str, move response: HttpResponse) -> FakeTransport {
+    FakeTransport { expected_method: method, expected_url: url, response }
+}
+
+priv fn copy_response(response: view HttpResponse) -> HttpResponse {
+    let headers: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    for header in response.headers { headers.push(HttpHeader { name: header.name.clone(), value: header.value.clone() }) }
+    HttpResponse { status: response.status, headers, body: response.body.clone() }
+}
+
+priv fn fake_send(fake: view FakeTransport, request: view HttpRequest) -> HttpResponse fails { TransportError } {
+    if request.method != fake.expected_method || request.url != fake.expected_url { fail TransportError.InvalidRequest }
+    copy_response(fake.response)
+}
+
+priv fn request_wait_ns(last_started: Option<u64>, now: u64, min_interval_ns: u64) -> u64 {
+    let .Some(last) = last_started else { return 0u64 }
+    let elapsed: u64 = if now >= last { now - last } else { 0u64 }
+    if elapsed >= min_interval_ns { 0u64 } else { min_interval_ns - elapsed }
+}
+
+priv fn response_header(response: view HttpResponse, name: str) -> Option<str> {
+    let wanted: str = std.text.ascii_lower_str(name)
+    for header in response.headers {
+        if std.text.ascii_lower_str(header.name) == wanted { return Option.Some(header.value.clone()) }
+    }
+    Option.None
+}
+
+priv fn response_disposition(response: view HttpResponse) -> HttpDisposition {
+    if response.status >= 200u16 && response.status < 300u16 { return .Success }
+    if response.status == 401u16 { return .AuthenticationRequired }
+    if response.status == 403u16 { return .AccessDenied }
+    if response.status == 429u16 { return .RateLimited }
+    if response.status >= 500u16 && response.status <= 599u16 { return .TransientFailure }
+    if response.status >= 300u16 && response.status <= 399u16 {
+        let location: Option<str> = response_header(response, "location")
+        if location is .Some(value) && value.contains("/login") { return .LoginRedirect }
+        return .Redirect
+    }
+    .ClientFailure
+}
+
+priv fn retry_after_seconds(response: view HttpResponse) -> Option<u64> {
+    let .Some(value) = response_header(response, "retry-after") else { return .None }
+    try { Option.Some(std.num.parse_u64(value)?) } catch { std.Malformed { .. } => Option.None, std.Overflow { .. } => Option.None }
+}
+
+priv fn append_quoted(mut output: std.bytes.Bytes, value: [u8]) {
+    output.push_byte('"')
+    for byte in value {
+        if byte == '"' || byte == '\\' { output.push_byte('\\') }
+        output.push_byte(byte)
+    }
+    output.push_byte('"')
+}
+
+priv fn append_quoted_str(mut output: std.bytes.Bytes, value: str) {
+    output.push_byte('"')
+    for i in 0u64..value.len() {
+        let byte: u8 = value.byte(i)
+        if byte == '"' || byte == '\\' { output.push_byte('\\') }
+        output.push_byte(byte)
+    }
+    output.push_byte('"')
+}
+
+priv fn append_config_value(mut output: std.bytes.Bytes, key: str, value: str) {
+    output.push_str(key)
+    output.push_str(" = ")
+    append_quoted_str(mut output, value)
+    output.push_byte('\n')
+}
+
+priv fn append_config_header(mut output: std.bytes.Bytes, value: [u8]) {
+    output.push_str("header = ")
+    append_quoted(mut output, value)
+    output.push_byte('\n')
+}
+
+priv fn curl_config_with_output(request: view HttpRequest, policy: view TransportPolicy, session: Option<view SessionCookie>, output_path: Option<str>, header_path: str, max_bytes: u64) -> std.bytes.Bytes {
+    let config: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+    append_config_value(mut config, "url", request.url)
+    append_config_value(mut config, "request", if request.method is .Get { "GET" } else { "POST" })
+    append_config_value(mut config, "max-filesize", std.text.show(max_bytes))
+    append_config_value(mut config, "dump-header", header_path)
+    if output_path is .Some(path) { append_config_value(mut config, "output", path) }
+    append_config_value(mut config, "header", "Expect:")
+    for header in request.headers {
+        let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(header.name.len() + header.value.len() + 2u64)
+        defer line.zeroize()
+        line.push_str(header.name)
+        line.push_str(": ")
+        line.push_str(header.value)
+        append_config_header(mut config, line.view_of())
+    }
+    if request.use_session {
+        let .Some(cookie) = session else { return config }
+        let line: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cookie.name.len() + cookie.value.len() + 9u64)
+        defer line.zeroize()
+        line.push_str("Cookie: ")
+        line.push_str(cookie.name)
+        line.push_byte('=')
+        line.push_bytes(cookie.value.view_of())
+        append_config_header(mut config, line.view_of())
+    }
+    if request.body is .Some(body) { append_config_value(mut config, "data-raw", body) }
+    config
+}
+
+priv fn curl_config(request: view HttpRequest, policy: view TransportPolicy, session: Option<view SessionCookie>) -> std.bytes.Bytes {
+    curl_config_with_output(request, policy, session, .None, "-", policy.max_response_bytes)
+}
+
+priv fn safe_config_path(path: str) -> bool {
+    if path.is_empty() || path.len() > MAX_HTTP_URL_BYTES { return false }
+    for i in 0u64..path.len() { if path.byte(i) < 32u8 || path.byte(i) == 127u8 { return false } }
+    true
+}
+
+priv fn curl_environment() -> Vec<str> needs { std.sys.Env } fails { TransportError } {
+    let env: Vec<str> = Vec.new<str>()
+    let .Some(path) = std.sys.Env.var("PATH") else { fail TransportError.CurlUnavailable }
+    env.push("PATH=${path}")
+    if std.sys.Env.var("SSL_CERT_FILE") is .Some(cert_file) { env.push("SSL_CERT_FILE=${cert_file}") }
+    if std.sys.Env.var("SSL_CERT_DIR") is .Some(cert_dir) { env.push("SSL_CERT_DIR=${cert_dir}") }
+    env.push("LC_ALL=C")
+    env
+}
+
+priv fn curl_command(policy: view TransportPolicy) -> std.sys.Command needs { std.sys.Env } fails { TransportError } {
+    let cmd: std.sys.Command = std.sys.command("curl")
+    cmd.env = Option.Some(curl_environment()?)
+    std.sys.arg(mut cmd, "-q")
+    std.sys.arg(mut cmd, "--silent")
+    std.sys.arg(mut cmd, "--show-error")
+    std.sys.arg(mut cmd, "--noproxy")
+    std.sys.arg(mut cmd, "*")
+    std.sys.arg(mut cmd, "--http1.1")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, std.text.show(policy.connect_timeout_seconds))
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, std.text.show(policy.request_timeout_seconds))
+    std.sys.arg(mut cmd, "--write-out")
+    std.sys.arg(mut cmd, "%{stderr}\n%{http_code}")
+    std.sys.arg(mut cmd, "--config")
+    std.sys.arg(mut cmd, "-")
+    std.sys.timeout(mut cmd, policy.request_timeout_seconds * 1000000000u64 + 2000000000u64)
+    cmd
+}
+
+priv fn curl_status(stderr: str) -> u16 fails { TransportError} {
+    if stderr.len() < 3u64 { fail TransportError.MalformedStatus }
+    let code_text: str = stderr[stderr.len() - 3u64..].clone()
+    for i in 0u64..3u64 { if code_text.byte(i) < '0' || code_text.byte(i) > '9' { fail TransportError.MalformedStatus } }
+    let code: u64 = try { std.num.parse_u64(code_text)? } catch { std.Malformed { .. } => fail TransportError.MalformedStatus, std.Overflow { .. } => fail TransportError.MalformedStatus }
+    if code == 0u64 || code > 999u64 { fail TransportError.MalformedStatus }
+    code.to_u16()
+}
+
+priv fn selected_response_header(name: str) -> bool {
+    name == "location" || name == "content-type" || name == "content-length" || name == "content-range" || name == "content-encoding" || name == "etag" || name == "last-modified" || name == "retry-after" || name == "accept-ranges"
+}
+
+priv fn parse_curl_output(stdout: str, status: u16, max_body_bytes: u64) -> HttpResponse fails { TransportError } {
+    let header_end: u64 = try { stdout.find("\r\n\r\n")? } catch { std.NotFound { .. } => fail TransportError.MalformedResponse }
+    let block: str = stdout[0u64..header_end].clone()
+    let lines: Vec<str> = block.split("\r\n")
+    let .Some(status_line) = lines.get_view(0u64) else { fail TransportError.MalformedResponse }
+    if !status_line.starts_with("HTTP/1.1 ") && !status_line.starts_with("HTTP/1.0 ") { fail TransportError.MalformedResponse }
+    let space_at: u64 = try { status_line.find(" ")? } catch { std.NotFound { .. } => fail TransportError.MalformedResponse }
+    if space_at + 4u64 > status_line.len() { fail TransportError.MalformedResponse }
+    let line_status: str = status_line[space_at + 1u64..space_at + 4u64].clone()
+    let parsed_status: u64 = try { std.num.parse_u64(line_status)? } catch { std.Malformed { .. } => fail TransportError.MalformedResponse, std.Overflow { .. } => fail TransportError.MalformedResponse }
+    if parsed_status < 100u64 || parsed_status > 599u64 { fail TransportError.MalformedResponse }
+    if parsed_status != status.to_u64() { fail TransportError.MalformedStatus }
+    let headers: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    for i in 1u64..lines.len() {
+        let .Some(line) = lines.get_view(i) else { fail TransportError.MalformedResponse }
+        let colon: u64 = try { line.find(":")? } catch { std.NotFound { .. } => fail TransportError.MalformedResponse }
+        if colon == 0u64 { fail TransportError.MalformedResponse }
+        let raw_name: str = line[0u64..colon].clone()
+        for j in 0u64..raw_name.len() { if !http_token_byte(raw_name.byte(j)) { fail TransportError.MalformedResponse } }
+        let name: str = std.text.ascii_lower_str(raw_name)
+        let value: str = line[colon + 1u64..].trim().clone()
+        for j in 0u64..value.len() { if value.byte(j) < 32u8 || value.byte(j) > 126u8 { fail TransportError.MalformedResponse } }
+        if selected_response_header(name) {
+            for existing in headers { if existing.name == name { fail TransportError.MalformedResponse } }
+            headers.push(HttpHeader { name, value })
+        }
+    }
+    let body_start: u64 = header_end + 4u64
+    let body: str = stdout[body_start..stdout.len()].clone()
+    if body.len() > max_body_bytes { fail TransportError.ResponseTooLarge }
+    HttpResponse { status, headers, body }
+}
+
+priv fn curl_send(mut transport: CurlTransport, request: view HttpRequest, session: Option<view SessionCookie>) -> HttpResponse needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError, TransportError } {
+    validate_request(request, transport.policy, session)?
+    let wait_ns: u64 = request_wait_ns(transport.last_started_ns, std.sys.Clock.now(), transport.policy.min_interval_ns)
+    if wait_ns > 0u64 { std.sys.Clock.sleep(std.time.nanos(wait_ns)) }
+    transport.last_started_ns = Option.Some(std.sys.Clock.now())
+    let config: std.bytes.Bytes = curl_config(request, transport.policy, session)
+    defer config.zeroize()
+    let command: std.sys.Command = curl_command(transport.policy)?
+    let child: std.sys.PipeChild = std.sys.spawn_stdin(command)?
+    let write_error: Option<std.sys.IoError> = try {
+        child.write_all(config.view_of())?
+        Option.None
+    } catch { error => Option.Some(error) }
+    if write_error is .Some(error) {
+        std.sys.PipeChild.abort(move child)
+        fail error
+    }
+    let output: std.sys.Output = std.sys.PipeChild.close(move child)?
+    if output.status is .Code { code: 63u8 } { fail TransportError.ResponseTooLarge }
+    if output.timed_out { fail TransportError.Timeout }
+    if output.status is .Code { code: 28u8 } { fail TransportError.Timeout }
+    if !(output.status is .Code { code: 0u8 }) { fail TransportError.CurlFailed }
+    let status: u16 = curl_status(output.stderr)?
+    let response: HttpResponse = parse_curl_output(output.stdout, status, transport.policy.max_response_bytes)?
+    response
+}
+
+priv fn curl_status_optional(stderr: str) -> Option<u16> {
+    try { Option.Some(curl_status(stderr)?) } catch {
+        TransportError.InvalidRequest => .None,
+        TransportError.InvalidUrl => .None,
+        TransportError.UnapprovedHost => .None,
+        TransportError.SessionHostMismatch => .None,
+        TransportError.MissingSession => .None,
+        TransportError.MalformedResponse => .None,
+        TransportError.MalformedStatus => .None,
+        TransportError.CurlUnavailable => .None,
+        TransportError.CurlFailed => .None,
+        TransportError.ResponseTooLarge => .None,
+        TransportError.Timeout => .None,
+    }
+}
+
+priv fn remove_temp_if_exists(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+}
+
+priv fn remove_temp_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { remove_temp_if_exists(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn curl_download(mut transport: CurlTransport, request: view HttpRequest, output_path: str, header_path: str, max_bytes: u64) -> HttpFileResponse needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs } fails { std.sys.IoError, TransportError } {
+    validate_request(request, transport.policy, .None)?
+    if request.method != .Get || request.body is .Some(_) || request.use_session || !safe_config_path(output_path) || !safe_config_path(header_path) || output_path == header_path || max_bytes == 0u64 || max_bytes > 4294967296u64 { fail TransportError.InvalidRequest }
+    if std.sys.Fs.stat(output_path)?.kind != std.sys.FileKind.File || std.sys.Fs.stat(header_path)?.kind != std.sys.FileKind.File { fail TransportError.InvalidRequest }
+    defer remove_temp_quiet(header_path)
+    let wait_ns: u64 = request_wait_ns(transport.last_started_ns, std.sys.Clock.now(), transport.policy.min_interval_ns)
+    if wait_ns > 0u64 { std.sys.Clock.sleep(std.time.nanos(wait_ns)) }
+    transport.last_started_ns = Option.Some(std.sys.Clock.now())
+    let config: std.bytes.Bytes = curl_config_with_output(request, transport.policy, .None, Option.Some(output_path.clone()), header_path, max_bytes)
+    defer config.zeroize()
+    let command: std.sys.Command = curl_command(transport.policy)?
+    let child: std.sys.PipeChild = std.sys.spawn_stdin(command)?
+    let write_error: Option<std.sys.IoError> = try {
+        child.write_all(config.view_of())?
+        Option.None
+    } catch { error => Option.Some(error) }
+    if write_error is .Some(error) {
+        std.sys.PipeChild.abort(move child)
+        fail error
+    }
+    let output: std.sys.Output = std.sys.PipeChild.close(move child)?
+    let status: Option<u16> = curl_status_optional(output.stderr)
+    let headers: Vec<HttpHeader> = try {
+        if status is .Some(code) && std.sys.Fs.exists(header_path)? {
+            let header_bytes: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(header_path, 65536u64)?
+            let header_text: str = try { header_bytes.to_str()? } catch { std.Malformed { .. } => fail TransportError.MalformedResponse }
+            parse_curl_output(header_text, code, 0u64)?.headers
+        } else {
+            Vec.new<HttpHeader>()
+        }
+    } catch { error => { remove_temp_quiet(header_path); fail error } }
+    remove_temp_if_exists(header_path)?
+    let result: HttpFileResponse = HttpFileResponse { status, headers, curl_exit: output.status, timed_out: output.timed_out }
+    result
+}

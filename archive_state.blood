@@ -1,0 +1,743 @@
+namespace humbleblood
+
+const CURRENT_STATE_SCHEMA: u64 = 5u64
+const MAX_INVENTORY_BYTES: u64 = 16777216u64
+
+@derive(std.Json, std.Eq)
+priv struct AssetRevision {
+    asset_id: str,
+    revision: u64,
+    relative_path: str,
+    sha256: Option<str>,
+    title: str = "",
+    purchase_id: str = "",
+    purchase_title: str = "",
+    entitlement_id: str = "",
+    download_key: str = "",
+    filename: str = "",
+    format: str = "",
+    platform: str = "",
+    size_bytes: Option<u64> = .None,
+    publisher_md5: Option<str> = .None,
+    publisher_sha1: Option<str> = .None,
+    available_until: Option<str> = .None,
+    available: bool = true,
+}
+
+
+priv struct AssetIdentity {
+    purchase_id: str,
+    entitlement_id: str,
+    platform: str,
+    format: str,
+}
+
+priv struct AssetPathRequest {
+    purchase_title: str,
+    purchase_id: str,
+    asset_title: str,
+    asset_id: str,
+    format: str,
+    revision: u64,
+}
+
+
+@derive(std.Eq)
+priv struct AssetMetadata {
+    asset_id: str,
+    title: str,
+    purchase_id: str,
+    purchase_title: str,
+    entitlement_id: str,
+    download_key: str,
+    filename: str,
+    format: str,
+    platform: str,
+    size_bytes: Option<u64>,
+    publisher_md5: Option<str>,
+    publisher_sha1: Option<str>,
+    available_until: Option<str>,
+}
+@derive(std.Json)
+priv struct LegacyAsset {
+    asset_id: str,
+    relative_path: str,
+}
+
+@derive(std.Json)
+priv struct LegacyInventory {
+    schema_version: u64,
+    assets: Vec<LegacyAsset> = [],
+}
+
+
+@derive(std.Json, std.Eq, Copy)
+priv enum ArtifactStatus {
+    LocalOnly,
+    Changed,
+    Missing,
+}
+
+@derive(std.Json, std.Eq, Copy)
+priv enum IntegrityStatus {
+    LocalOnly,
+    PublisherVerified,
+    Corrupt,
+}
+
+@derive(std.Json, std.Eq)
+priv struct LocalArtifact {
+    artifact_id: str,
+    asset_id: Option<str>,
+    relative_path: str,
+    format: str,
+    size_bytes: u64,
+    sha256: str,
+    verification_status: ArtifactStatus,
+    publisher_md5: Option<str> = .None,
+    integrity_status: IntegrityStatus = .LocalOnly,
+}
+
+@derive(std.Json)
+priv struct LegacyInventoryV2 {
+    schema_version: u64,
+    generation: u64,
+    last_scan_at: Option<u64>,
+    assets: Vec<AssetRevision> = [],
+}
+
+
+@derive(std.Json)
+priv struct LegacyLocalArtifactV3 {
+    artifact_id: str,
+    asset_id: Option<str>,
+    relative_path: str,
+    format: str,
+    size_bytes: u64,
+    sha256: str,
+    verification_status: ArtifactStatus,
+}
+
+@derive(std.Json)
+priv struct LegacyInventoryV3 {
+    schema_version: u64,
+    generation: u64,
+    last_scan_at: Option<u64>,
+    assets: Vec<AssetRevision> = [],
+    local_artifacts: Vec<LegacyLocalArtifactV3> = [],
+}
+
+@derive(std.Json, std.Eq)
+priv struct Inventory {
+    schema_version: u64,
+    generation: u64,
+    last_scan_at: Option<u64>,
+    last_scan_complete: bool = true,
+    assets: Vec<AssetRevision> = [],
+    local_artifacts: Vec<LocalArtifact> = [],
+}
+
+@derive(std.Eq, Copy)
+priv enum StateError {
+    InvalidState,
+    UnsupportedSchema { version: u64 },
+    UnsafeRelativePath,
+    DuplicateRevision,
+    PathCollision,
+    InvalidRevision,
+    ArchiveNotDirectory,
+    JournalConflict,
+    StaleGeneration,
+}
+
+priv fn empty_inventory() -> Inventory {
+    Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: 0u64, last_scan_at: .None, assets: [], local_artifacts: [] }
+}
+
+priv fn canonical_asset_id(identity: AssetIdentity) -> str {
+    "${identity.purchase_id.len()}:${identity.purchase_id}${identity.entitlement_id.len()}:${identity.entitlement_id}${identity.platform.len()}:${identity.platform}${identity.format.len()}:${identity.format}"
+}
+
+priv fn component_is_safe(component: str) -> bool {
+    if component.is_empty() || component == "." || component == ".." { return false }
+    if component.ends_with(".") || component.ends_with(" ") { return false }
+    for i in 0u64..component.len() {
+        let byte: u8 = component.byte(i)
+        if byte < 32u8 || byte == 127u8 || byte == 34u8 || byte == 42u8 || byte == 47u8 || byte == 58u8 || byte == 60u8 || byte == 62u8 || byte == 63u8 || byte == 92u8 || byte == 124u8 { return false }
+    }
+    let dot: u64 = std.text.find(component, ".") catch { NotFound => component.len() }
+    let base: str = std.text.ascii_lower_str(component[..dot].clone())
+    if base == "con" || base == "prn" || base == "aux" || base == "nul" { return false }
+    if base.len() == 4u64 {
+        let prefix: str = base[..3u64].clone()
+        let digit: u8 = base.byte(3u64)
+        if (prefix == "com" || prefix == "lpt") && digit >= 49u8 && digit <= 57u8 { return false }
+    }
+    true
+}
+
+priv fn relative_path_is_safe(path: str) -> bool {
+    if path.is_empty() || std.path.is_abs(path) || path.contains("\\") || path.contains(":") { return false }
+    let components: Vec<str> = path.split("/")
+    if components.is_empty() { return false }
+    for component in components {
+        if !component_is_safe(component) { return false }
+    }
+    true
+}
+
+
+priv fn resolved_destination(archive: str, relative_path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !relative_path_is_safe(relative_path) { return .None }
+    if !std.sys.Fs.exists(archive)? || std.sys.Fs.stat(archive)?.kind != std.sys.FileKind.Dir { return .None }
+    let root: str = std.path.resolve(archive)?
+    let components: Vec<str> = relative_path.split("/")
+    let current: str = root.clone()
+    let parent_exists: bool = true
+    for i in 0u64..components.len() {
+        let .Some(component_view) = components.get_view(i) else { return .None }
+        let component: str = component_view.to_owned()
+        if parent_exists {
+            let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(current)?
+            for entry in entries {
+                if std.text.ascii_lower_str(entry.name) == std.text.ascii_lower_str(component) && entry.name != component { return .None }
+            }
+        }
+        current = std.path.join(current, component)
+        if parent_exists && std.sys.Fs.exists(current)? {
+            let kind: std.sys.FileKind = std.sys.Fs.stat(current)?.kind
+            if kind == std.sys.FileKind.Symlink { return .None }
+            if i + 1u64 == components.len() {
+                if kind != std.sys.FileKind.File { return .None }
+            } else if kind != std.sys.FileKind.Dir { return .None }
+        } else {
+            parent_exists = false
+        }
+    }
+    if !std.path.is_under_in(std.path.host_flavor(), current, root) { return .None }
+    Option.Some(current)
+}
+
+priv fn safe_component(input: str) -> str fails { std.Malformed } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..input.len() {
+        let byte: u8 = input.byte(i)
+        if byte < 32u8 || byte == 127u8 || byte == 34u8 || byte == 42u8 || byte == 47u8 || byte == 58u8 || byte == 60u8 || byte == 62u8 || byte == 63u8 || byte == 92u8 || byte == 124u8 {
+            bytes.push_byte(95u8)
+        } else {
+            bytes.push_byte(byte)
+        }
+    }
+    let view: [u8] = bytes.view_of()
+    let end: u64 = loop (n: u64 = view.len()) {
+        if n == 0u64 { break 0u64 }
+        let last: u8 = view[n - 1u64]
+        if last == 46u8 || last == 32u8 { continue(n - 1u64) }
+        break n
+    }
+    let sanitized: str = std.text.from_utf8_slice(view[..end])?
+    let nonempty: str = if sanitized.is_empty() { "untitled" } else { sanitized }
+    let boundary: u64 = std.text.floor_char_boundary(nonempty, 96u64)
+    let short: str = nonempty[..boundary].clone()
+    let safe_end: u64 = loop (n: u64 = short.len()) {
+        if n == 0u64 { break 0u64 }
+        let last: u8 = short.byte(n - 1u64)
+        if last == 46u8 || last == 32u8 { continue(n - 1u64) }
+        break n
+    }
+    let trimmed: str = short[..safe_end].clone()
+    let component: str = if trimmed.is_empty() { "untitled" } else { trimmed }
+    let prefix: str = if component_is_reserved(component) { "_" } else { "" }
+    let result: str = ""
+    result.push(prefix)
+    result.push(component)
+    result
+}
+
+priv fn component_is_reserved(component: str) -> bool {
+    let dot: u64 = std.text.find(component, ".") catch { NotFound => component.len() }
+    let base: str = std.text.ascii_lower_str(component[..dot].clone())
+    if base == "con" || base == "prn" || base == "aux" || base == "nul" { return true }
+    if base.len() != 4u64 { return false }
+    let prefix: str = base[..3u64].clone()
+    let digit: u8 = base.byte(3u64)
+    (prefix == "com" || prefix == "lpt") && digit >= 49u8 && digit <= 57u8
+}
+
+priv fn stable_id_suffix(id: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(id).view_of())
+    std.enc.hex_32(digest)
+}
+
+priv fn safe_purchase_component(title: str, purchase_id: str) -> str fails { std.Malformed, StateError } {
+    if purchase_id.is_empty() { fail StateError.InvalidState }
+    let clean: str = safe_component(title)?
+    let result: str = ""
+    result.push(clean)
+    result.push("--")
+    result.push(stable_id_suffix(purchase_id))
+    result
+}
+
+priv fn safe_asset_filename(title: str, asset_id: str, format: str, revision: u64) -> str fails { std.Malformed, StateError } {
+    if asset_id.is_empty() || revision == 0u64 { fail StateError.InvalidRevision }
+    let extension: str = std.text.ascii_lower_str(format)
+    if extension != "epub" && extension != "pdf" && extension != "cbz" { fail StateError.InvalidState }
+    let clean: str = safe_component(title)?
+    let result: str = ""
+    result.push(clean)
+    result.push("--")
+    result.push(stable_id_suffix(asset_id))
+    if revision > 1u64 {
+        result.push("~r")
+        result.push_u64(revision)
+    }
+    result.push(".")
+    result.push(extension)
+    result
+}
+
+priv fn safe_asset_relative_path(request: AssetPathRequest) -> str fails { std.Malformed, StateError } {
+    let purchase_dir: str = safe_purchase_component(request.purchase_title, request.purchase_id)?
+    let filename: str = safe_asset_filename(request.asset_title, request.asset_id, request.format, request.revision)?
+    let path: str = std.path.join(std.path.join("books", purchase_dir), filename)
+    if !relative_path_is_safe(path) { fail StateError.UnsafeRelativePath }
+    path
+}
+
+priv fn revision_path(base: str, revision: u64) -> str fails { StateError } {
+    if revision < 2u64 || !relative_path_is_safe(base) { fail StateError.InvalidRevision }
+    let dot: u64 = std.text.rfind(base, ".") catch { NotFound => base.len() }
+    let result: str = ""
+    result.push(base[..dot].clone())
+    result.push("~r")
+    result.push_u64(revision)
+    if dot < base.len() { result.push(base[dot..].clone()) }
+    if !relative_path_is_safe(result) { fail StateError.UnsafeRelativePath }
+    result
+}
+
+priv fn inventory_add_revision(move state: Inventory, asset_id: str, desired_path: str, sha256: Option<str>) -> Inventory fails { StateError } {
+    validate_inventory(state)?
+    if asset_id.is_empty() || !relative_path_is_safe(desired_path) { fail StateError.UnsafeRelativePath }
+    if state.generation == std.u64.MAX { fail StateError.StaleGeneration }
+    let latest_revision: u64 = 0u64
+    let base_path: str = ""
+    for asset in state.assets {
+        if asset.asset_id == asset_id {
+            if asset.revision > latest_revision { latest_revision = asset.revision }
+            if asset.revision == 1u64 { base_path = asset.relative_path.clone() }
+        }
+    }
+    if latest_revision == std.u64.MAX { fail StateError.InvalidRevision }
+    let next_revision: u64 = latest_revision + 1u64
+    let path: str = if next_revision == 1u64 { desired_path.clone() } else { revision_path(base_path, next_revision)? }
+    for existing in state.assets {
+        if std.text.ascii_lower_str(existing.relative_path) == std.text.ascii_lower_str(path) { fail StateError.PathCollision }
+    }
+    state.assets.push(AssetRevision { asset_id: asset_id.clone(), revision: next_revision, relative_path: path, sha256: sha256.clone() })
+    state.generation += 1u64
+    validate_inventory(state)?; state
+}
+
+
+priv fn inventory_add_local_artifact(move state: Inventory, artifact: LocalArtifact) -> Inventory fails { StateError } {
+    validate_inventory(state)?
+    if state.generation == std.u64.MAX { fail StateError.StaleGeneration }
+    for i in 0u64..state.local_artifacts.len() {
+        let existing: LocalArtifact = state.local_artifacts[i]
+        if existing.artifact_id == artifact.artifact_id {
+            if existing.asset_id != artifact.asset_id || existing.relative_path != artifact.relative_path || existing.format != artifact.format || existing.size_bytes != artifact.size_bytes || existing.sha256 != artifact.sha256 { fail StateError.InvalidState }
+            if existing.publisher_md5 == artifact.publisher_md5 && existing.integrity_status == artifact.integrity_status {
+                if existing.verification_status == artifact.verification_status || artifact.integrity_status != .PublisherVerified { return state }
+                state.local_artifacts[i].verification_status = artifact.verification_status
+                state.generation += 1u64
+                validate_inventory(state)?
+                return state
+            }
+            if existing.integrity_status == .PublisherVerified && artifact.integrity_status != .PublisherVerified { return state }
+            if artifact.integrity_status == .PublisherVerified && artifact.publisher_md5 is .Some(new_md5) {
+                if existing.publisher_md5 is .Some(old_md5) && old_md5 != new_md5 { fail StateError.InvalidState }
+                state.local_artifacts[i].publisher_md5 = Option.Some(new_md5.clone())
+                state.local_artifacts[i].integrity_status = .PublisherVerified
+                state.local_artifacts[i].verification_status = artifact.verification_status
+                state.generation += 1u64
+                validate_inventory(state)?
+                return state
+            }
+            fail StateError.InvalidState
+        }
+    }
+    state.local_artifacts.push(LocalArtifact { artifact_id: artifact.artifact_id.clone(), asset_id: artifact.asset_id.clone(), relative_path: artifact.relative_path.clone(), format: artifact.format.clone(), size_bytes: artifact.size_bytes, sha256: artifact.sha256.clone(), verification_status: artifact.verification_status, publisher_md5: artifact.publisher_md5.clone(), integrity_status: artifact.integrity_status })
+    state.generation += 1u64
+    validate_inventory(state)?
+    state
+}
+
+
+priv fn metadata_identity_matches(row: AssetRevision, meta: AssetMetadata) -> bool {
+    row.title == meta.title && row.purchase_title == meta.purchase_title && row.entitlement_id == meta.entitlement_id && row.download_key == meta.download_key && row.filename == meta.filename && row.format == meta.format && row.platform == meta.platform
+}
+
+priv fn inventory_apply_scan(move state: Inventory, rows: [AssetMetadata], mark_unavailable: [str], scan_complete: bool, now: u64) -> Inventory fails { std.Malformed, StateError } {
+    validate_inventory(state)?
+    if state.generation == std.u64.MAX { fail StateError.StaleGeneration }
+    let changed: bool = false
+    for meta in rows {
+        let desired: str = safe_asset_relative_path(AssetPathRequest { purchase_title: meta.purchase_title.clone(), purchase_id: meta.purchase_id.clone(), asset_title: meta.title.clone(), asset_id: meta.asset_id.clone(), format: meta.format.clone(), revision: 1u64 })?
+        let found: bool = false
+        let base_path: str = ""
+        let latest_index: u64 = 0u64
+        let latest_revision: u64 = 0u64
+        for i in 0u64..state.assets.len() {
+            let row: AssetRevision = state.assets[i]
+            if row.asset_id == meta.asset_id {
+                found = true
+                if row.revision == 1u64 { base_path = row.relative_path.clone() }
+                if row.revision >= latest_revision { latest_revision = row.revision; latest_index = i }
+            }
+        }
+        if !found {
+            state.assets.push(AssetRevision {
+                asset_id: meta.asset_id.clone(),
+                revision: 1u64,
+                relative_path: desired,
+                sha256: .None,
+                title: meta.title.clone(),
+                purchase_id: meta.purchase_id.clone(),
+                purchase_title: meta.purchase_title.clone(),
+                entitlement_id: meta.entitlement_id.clone(),
+                download_key: meta.download_key.clone(),
+                filename: meta.filename.clone(),
+                format: meta.format.clone(),
+                platform: meta.platform.clone(),
+                size_bytes: meta.size_bytes,
+                publisher_md5: meta.publisher_md5.clone(),
+                publisher_sha1: meta.publisher_sha1.clone(),
+                available_until: meta.available_until.clone(),
+                available: true,
+            })
+            changed = true
+        } else {
+            let latest: AssetRevision = state.assets[latest_index]
+            if metadata_identity_matches(latest, meta) {
+                if latest.size_bytes != meta.size_bytes || latest.publisher_md5 != meta.publisher_md5 || latest.publisher_sha1 != meta.publisher_sha1 || latest.available_until != meta.available_until || !latest.available {
+                    state.assets[latest_index].size_bytes = meta.size_bytes
+                    state.assets[latest_index].publisher_md5 = meta.publisher_md5.clone()
+                    state.assets[latest_index].publisher_sha1 = meta.publisher_sha1.clone()
+                    state.assets[latest_index].available_until = meta.available_until.clone()
+                    state.assets[latest_index].available = true
+                    changed = true
+                }
+            } else {
+                if latest_revision == std.u64.MAX { fail StateError.InvalidRevision }
+                let next_revision: u64 = latest_revision + 1u64
+                let path: str = revision_path(base_path, next_revision)?
+                for existing in state.assets {
+                    if std.text.ascii_lower_str(existing.relative_path) == std.text.ascii_lower_str(path) { fail StateError.PathCollision }
+                }
+                state.assets.push(AssetRevision {
+                    asset_id: meta.asset_id.clone(),
+                    revision: next_revision,
+                    relative_path: path,
+                    sha256: .None,
+                    title: meta.title.clone(),
+                    purchase_id: meta.purchase_id.clone(),
+                    purchase_title: meta.purchase_title.clone(),
+                    entitlement_id: meta.entitlement_id.clone(),
+                    download_key: meta.download_key.clone(),
+                    filename: meta.filename.clone(),
+                    format: meta.format.clone(),
+                    platform: meta.platform.clone(),
+                    size_bytes: meta.size_bytes,
+                    publisher_md5: meta.publisher_md5.clone(),
+                    publisher_sha1: meta.publisher_sha1.clone(),
+                    available_until: meta.available_until.clone(),
+                    available: true,
+                })
+                changed = true
+            }
+        }
+    }
+    for id in mark_unavailable {
+        for i in 0u64..state.assets.len() {
+            let row: AssetRevision = state.assets[i]
+            if row.asset_id == id && row.available {
+                state.assets[i].available = false
+                changed = true
+            }
+        }
+    }
+    if state.last_scan_at != Option.Some(now) || state.last_scan_complete != scan_complete {
+        state.last_scan_at = Option.Some(now)
+        state.last_scan_complete = scan_complete
+        changed = true
+    }
+    if changed { state.generation += 1u64 }
+    validate_inventory(state)?
+    state
+}
+priv fn is_sha256_hex(value: str) -> bool {
+    if value.len() != 64u64 { return false }
+    for i in 0u64..value.len() {
+        let byte: u8 = value.byte(i)
+        if !((byte >= 48u8 && byte <= 57u8) || (byte >= 97u8 && byte <= 102u8)) { return false }
+    }
+    true
+}
+
+priv fn is_md5_hex(value: str) -> bool {
+    if value.len() != 32u64 { return false }
+    for i in 0u64..value.len() {
+        let byte: u8 = value.byte(i)
+        if !((byte >= 48u8 && byte <= 57u8) || (byte >= 97u8 && byte <= 102u8)) { return false }
+    }
+    true
+}
+priv fn is_sha1_hex(value: str) -> bool {
+    if value.len() != 40u64 { return false }
+    for i in 0u64..value.len() {
+        let byte: u8 = value.byte(i)
+        if !((byte >= 48u8 && byte <= 57u8) || (byte >= 97u8 && byte <= 102u8)) { return false }
+    }
+    true
+}
+
+
+priv fn validate_inventory(state: Inventory) fails { StateError } {
+    if state.schema_version != CURRENT_STATE_SCHEMA { fail StateError.InvalidState }
+    for i in 0u64..state.assets.len() {
+        let .Some(asset) = state.assets.get_view(i) else { fail StateError.InvalidState }
+        if asset.asset_id.is_empty() || asset.revision == 0u64 || !relative_path_is_safe(asset.relative_path) { fail StateError.UnsafeRelativePath }
+        if asset.format != "" {
+            if asset.format != "epub" && asset.format != "pdf" && asset.format != "cbz" { fail StateError.InvalidState }
+            if asset.purchase_id.is_empty() || asset.entitlement_id.is_empty() || asset.download_key.is_empty() || asset.filename.is_empty() { fail StateError.InvalidState }
+        }
+        if asset.publisher_md5 is .Some(md5) && !is_md5_hex(md5) { fail StateError.InvalidState }
+        if asset.publisher_sha1 is .Some(sha1) && !is_sha1_hex(sha1) { fail StateError.InvalidState }
+        for j in 0u64..i {
+            let .Some(previous) = state.assets.get_view(j) else { fail StateError.InvalidState }
+            if previous.asset_id == asset.asset_id && previous.revision == asset.revision { fail StateError.DuplicateRevision }
+            if std.text.ascii_lower_str(previous.relative_path) == std.text.ascii_lower_str(asset.relative_path) { fail StateError.PathCollision }
+        }
+        let revision_count: u64 = 0u64
+        let latest_revision: u64 = 0u64
+        let has_base: bool = false
+        for k in 0u64..state.assets.len() {
+            let .Some(sibling) = state.assets.get_view(k) else { fail StateError.InvalidState }
+            if sibling.asset_id == asset.asset_id {
+                revision_count += 1u64
+                if sibling.revision > latest_revision { latest_revision = sibling.revision }
+                if sibling.revision == 1u64 { has_base = true }
+            }
+        }
+        if !has_base || latest_revision != revision_count { fail StateError.InvalidState }
+    }
+    for i in 0u64..state.local_artifacts.len() {
+        let .Some(artifact) = state.local_artifacts.get_view(i) else { fail StateError.InvalidState }
+        if artifact.artifact_id.is_empty() || !relative_path_is_safe(artifact.relative_path) || !is_sha256_hex(artifact.sha256) { fail StateError.InvalidState }
+        if artifact.format != "epub" && artifact.format != "pdf" && artifact.format != "cbz" { fail StateError.InvalidState }
+        if artifact.publisher_md5 is .Some(md5) && !is_md5_hex(md5) { fail StateError.InvalidState }
+        if artifact.integrity_status == .PublisherVerified && artifact.publisher_md5 is .None { fail StateError.InvalidState }
+        for asset in state.assets {
+            if std.text.ascii_lower_str(asset.relative_path) == std.text.ascii_lower_str(artifact.relative_path) {
+                let same_owner: bool = artifact.asset_id is .Some(owner) && owner == asset.asset_id
+                if !same_owner { fail StateError.PathCollision }
+            }
+        }
+        for j in 0u64..i {
+            let .Some(previous) = state.local_artifacts.get_view(j) else { fail StateError.InvalidState }
+            if previous.artifact_id == artifact.artifact_id { fail StateError.InvalidState }
+            if std.text.ascii_lower_str(previous.relative_path) == std.text.ascii_lower_str(artifact.relative_path) { fail StateError.PathCollision }
+        }
+    }
+
+}
+
+priv fn decode_inventory(text: str) -> (Inventory, bool) fails { std.json.Bad, StateError } {
+    let value: std.json.Value = std.json.Value.parse(text)?
+    let .Some(version_value) = value.get_view("schema_version") else { fail StateError.InvalidState }
+    let .Some(version) = version_value.as_u64() else { fail StateError.InvalidState }
+    if version == 1u64 {
+        let legacy: LegacyInventory = std.json.decode<LegacyInventory>(text)?
+        let assets: Vec<AssetRevision> = Vec.new<AssetRevision>()
+        for old in legacy.assets {
+            if old.asset_id.is_empty() || !relative_path_is_safe(old.relative_path) { fail StateError.UnsafeRelativePath }
+            assets.push(AssetRevision { asset_id: old.asset_id.clone(), revision: 1u64, relative_path: old.relative_path.clone(), sha256: .None })
+        }
+        let migrated: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: 0u64, last_scan_at: .None, assets, local_artifacts: [] }
+        validate_inventory(migrated)?
+        return (migrated, true)
+    }
+    if version == 2u64 {
+        let legacy: LegacyInventoryV2 = std.json.decode<LegacyInventoryV2>(text)?
+        let migrated: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: legacy.generation, last_scan_at: legacy.last_scan_at, assets: legacy.assets, local_artifacts: [] }
+        validate_inventory(migrated)?
+        return (migrated, true)
+    }
+    if version == 3u64 {
+        let legacy: LegacyInventoryV3 = std.json.decode<LegacyInventoryV3>(text)?
+        let artifacts: Vec<LocalArtifact> = Vec.new<LocalArtifact>()
+        for old in legacy.local_artifacts {
+            artifacts.push(LocalArtifact { artifact_id: old.artifact_id.clone(), asset_id: old.asset_id.clone(), relative_path: old.relative_path.clone(), format: old.format.clone(), size_bytes: old.size_bytes, sha256: old.sha256.clone(), verification_status: old.verification_status, publisher_md5: .None, integrity_status: .LocalOnly })
+        }
+        let migrated: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: legacy.generation, last_scan_at: legacy.last_scan_at, assets: legacy.assets, local_artifacts: artifacts }
+        validate_inventory(migrated)?
+        return (migrated, true)
+    }
+    if version == 4u64 {
+        let legacy: Inventory = std.json.decode<Inventory>(text)?
+        let migrated: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: legacy.generation, last_scan_at: legacy.last_scan_at, last_scan_complete: legacy.last_scan_complete, assets: legacy.assets, local_artifacts: legacy.local_artifacts }
+        validate_inventory(migrated)?
+        return (migrated, true)
+    }
+    if version == CURRENT_STATE_SCHEMA {
+        let current: Inventory = std.json.decode<Inventory>(text)?
+        validate_inventory(current)?
+        return (current, false)
+    }
+    fail StateError.UnsupportedSchema { version }
+}
+
+
+priv fn state_dir_path(archive: str) -> str {
+    std.path.join(archive, ".humbleblood")
+}
+
+priv fn inventory_path(archive: str) -> str {
+    std.path.join(state_dir_path(archive), "inventory.json")
+}
+
+priv fn journal_dir_path(archive: str) -> str {
+    std.path.join(state_dir_path(archive), "journal")
+}
+
+priv fn journal_snapshot_path(archive: str, generation: u64) -> str {
+    let digits: str = std.text.show(generation)
+    let name: str = ""
+    for _i in 0u64..(20u64 - digits.len()) { name.push("0") }
+    name.push(digits)
+    name.push(".json")
+    std.path.join(journal_dir_path(archive), name)
+}
+
+priv fn ensure_state_directory(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, StateError } {
+    if std.sys.Fs.exists(path)? {
+        if std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir { return false }
+        fail StateError.ArchiveNotDirectory
+    }
+    std.sys.Fs.create_dir_mode(path, 0o700u32)?
+    true
+}
+
+priv fn ensure_state_directories(archive: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, StateError } {
+    if !std.sys.Fs.exists(archive)? || std.sys.Fs.stat(archive)?.kind != std.sys.FileKind.Dir { fail StateError.ArchiveNotDirectory }
+    let state_created: bool = ensure_state_directory(state_dir_path(archive))?
+    let journal_created: bool = ensure_state_directory(journal_dir_path(archive))?
+    state_created || journal_created
+}
+
+priv fn read_inventory_file(path: str) -> (Inventory, bool) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, StateError } {
+    let bytes: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_INVENTORY_BYTES)?
+    let text: str = try { bytes.to_str()? } catch { std.Malformed { .. } => fail StateError.InvalidState }
+    decode_inventory(text)?
+}
+
+priv fn write_inventory_file(path: str, state: Inventory) needs { std.sys.Fs } fails { std.sys.IoError, StateError } {
+    validate_inventory(state)?
+    let text: str = std.json.encode(state)
+    if text.len() > MAX_INVENTORY_BYTES { fail StateError.InvalidState }
+    std.sys.Fs.write_durable(path, std.bytes.of_str(text), .Stable)?
+}
+
+priv fn write_journal_snapshot(archive: str, state: Inventory) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, StateError } {
+    let path: str = journal_snapshot_path(archive, state.generation)
+    if std.sys.Fs.exists(path)? {
+        let (saved, _migrated): (Inventory, bool) = read_inventory_file(path)?
+        if saved != state { fail StateError.JournalConflict }
+        return
+    }
+    write_inventory_file(path, state)?
+}
+
+priv fn persist_state_locked(archive: str, state: Inventory) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, StateError } {
+    validate_inventory(state)?
+    write_journal_snapshot(archive, state)?
+    write_inventory_file(inventory_path(archive), state)?
+}
+
+priv fn recover_journal(archive: str, move initial: Inventory) -> Inventory needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, StateError } {
+    let current: Inventory = initial
+    loop {
+        if current.generation == std.u64.MAX { break }
+        let next_generation: u64 = current.generation + 1u64
+        let event_path: str = journal_snapshot_path(archive, next_generation)
+        if !std.sys.Fs.exists(event_path)? { break }
+        let (snapshot, _migrated): (Inventory, bool) = read_inventory_file(event_path)?
+        if snapshot.generation != next_generation { fail StateError.JournalConflict }
+        current = snapshot
+        write_inventory_file(inventory_path(archive), current)?
+    }
+    current
+}
+
+priv fn load_inventory_locked(archive: str) -> Inventory needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, StateError } {
+    let path: str = inventory_path(archive)
+    let journal_dir: str = journal_dir_path(archive)
+    if std.sys.Fs.exists(journal_dir)? && std.sys.Fs.stat(journal_dir)?.kind != std.sys.FileKind.Dir { fail StateError.ArchiveNotDirectory }
+    if !std.sys.Fs.exists(path)? {
+        return recover_journal(archive, empty_inventory())?
+    }
+    let (loaded, migrated): (Inventory, bool) = read_inventory_file(path)?
+    if migrated {
+        if loaded.generation == std.u64.MAX { fail StateError.StaleGeneration }
+        let next_generation: u64 = loaded.generation + 1u64
+        let next_event: str = journal_snapshot_path(archive, next_generation)
+        if std.sys.Fs.exists(next_event)? {
+            let (snapshot, _was_migrated): (Inventory, bool) = read_inventory_file(next_event)?
+            if snapshot.generation != next_generation { fail StateError.JournalConflict }
+            let recovered: Inventory = recover_journal(archive, snapshot)?
+            write_inventory_file(path, recovered)?
+            return recovered
+        }
+        let migrated_state: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: next_generation, last_scan_at: loaded.last_scan_at, assets: loaded.assets, local_artifacts: loaded.local_artifacts }
+        persist_state_locked(archive, migrated_state)?
+        return migrated_state
+    }
+    recover_journal(archive, loaded)?
+}
+
+priv fn initialize_archive_state(archive: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, StateError } {
+    let directories_created: bool = ensure_state_directories(archive)?
+    let path: str = inventory_path(archive)
+    let lock: std.sys.Fs.Lock = std.sys.Fs.lock_path(path)?
+    defer lock.release()
+    let had_inventory: bool = std.sys.Fs.exists(path)?
+    let state: Inventory = load_inventory_locked(archive)?
+    if !had_inventory && !std.sys.Fs.exists(path)? { write_inventory_file(path, state)? }
+    directories_created || !had_inventory
+}
+
+priv fn load_inventory(archive: str) -> Inventory needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, StateError } {
+    if !std.sys.Fs.exists(archive)? { return empty_inventory() }
+    if std.sys.Fs.stat(archive)?.kind != std.sys.FileKind.Dir { fail StateError.ArchiveNotDirectory }
+    let state_dir: str = state_dir_path(archive)
+    if !std.sys.Fs.exists(state_dir)? { return empty_inventory() }
+    if std.sys.Fs.stat(state_dir)?.kind != std.sys.FileKind.Dir { fail StateError.ArchiveNotDirectory }
+    let lock: std.sys.Fs.Lock = std.sys.Fs.lock_path(inventory_path(archive))?
+    defer lock.release()
+    load_inventory_locked(archive)?
+}
+
+priv fn save_inventory(archive: str, state: Inventory) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, StateError } {
+    ensure_state_directories(archive)?
+    let lock: std.sys.Fs.Lock = std.sys.Fs.lock_path(inventory_path(archive))?
+    defer lock.release()
+    let current: Inventory = load_inventory_locked(archive)?
+    if current.generation == std.u64.MAX || state.generation != current.generation + 1u64 { fail StateError.StaleGeneration }
+    persist_state_locked(archive, state)?
+}
+
+priv fn inventory_has_scan(archive: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, StateError } {
+    load_inventory(archive)?.last_scan_at.is_some()
+}

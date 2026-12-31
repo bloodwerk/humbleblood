@@ -1,0 +1,688 @@
+namespace humbleblood
+
+const TRANSFER_SCHEMA: u64 = 1u64
+const MAX_TRANSFER_BYTES: u64 = 4294967296u64
+const MAX_TRANSFER_CHECKPOINT_BYTES: u64 = 65536u64
+const TRANSFER_BUFFER_BYTES: u64 = 65536u64
+
+@derive(std.Json, std.Eq, Copy)
+priv enum TransferState {
+    Planned,
+    Transferring,
+    Interrupted,
+    Retryable,
+    Blocked,
+    Verifying,
+    Committed,
+    IntegrityFailed,
+}
+
+@derive(std.Json, std.Eq, Copy)
+priv enum TransferValidatorKind {
+    ETag,
+    LastModified,
+}
+
+@derive(std.Json, std.Eq)
+priv struct TransferCheckpoint {
+    schema_version: u64,
+    asset_id: str,
+    relative_path: str,
+    format: str,
+    expected_size: Option<u64>,
+    total_size: Option<u64>,
+    publisher_md5: Option<str>,
+    state: TransferState,
+    bytes_present: u64,
+    partial_sha256: Option<str>,
+    validator_kind: Option<TransferValidatorKind>,
+    validator: Option<str>,
+    final_sha256: Option<str>,
+    last_status: Option<u16>,
+}
+
+@derive(std.Eq)
+priv struct TransferSpec {
+    asset_id: str,
+    relative_path: str,
+    format: str,
+    expected_size: Option<u64>,
+    publisher_md5: Option<str>,
+}
+
+@derive(std.Eq)
+priv enum TransferOutcome {
+    Committed { relative_path: str, size_bytes: u64, sha256: str, integrity_status: IntegrityStatus },
+    AlreadyCommitted { relative_path: str, size_bytes: u64, sha256: str, integrity_status: IntegrityStatus },
+    Interrupted { bytes_present: u64 },
+    Blocked { status: u16 },
+    RateLimited,
+    Retryable { status: u16 },
+    IntegrityFailed,
+}
+
+@derive(std.Eq, Copy)
+priv enum TransferError {
+    InvalidSpec,
+    InvalidCheckpoint,
+    CheckpointMismatch,
+    UnsafePath,
+    DestinationExists,
+    CommittedFileMissing,
+    RangeMismatch,
+    ContentEncoding,
+    SizeMismatch,
+    PublisherMismatch,
+    InvalidFormat,
+    HashToolFailed,
+    JournalConflict,
+}
+
+priv struct TransferPaths {
+    target: str,
+    target_parent: str,
+    private_dir: str,
+    part: str,
+    segment: str,
+    headers: str,
+    checkpoint: str,
+}
+
+priv struct TransferValidator {
+    kind: TransferValidatorKind,
+    value: str,
+}
+
+@derive(std.Eq, Copy)
+priv struct ContentRange {
+    start: u64,
+    end: u64,
+    total: u64,
+}
+
+priv fn normalized_publisher_md5(value: Option<str>) -> Option<str> fails { TransferError } {
+    let .Some(raw) = value else { return .None }
+    let normalized: str = std.text.ascii_lower_str(raw)
+    if !is_md5_hex(normalized) { fail TransferError.InvalidSpec }
+    Option.Some(normalized)
+}
+
+priv fn validate_transfer_spec(spec: view TransferSpec) -> Option<str> fails { TransferError } {
+    if spec.asset_id.is_empty() || !relative_path_is_safe(spec.relative_path) { fail TransferError.InvalidSpec }
+    if spec.format != "epub" && spec.format != "pdf" && spec.format != "cbz" { fail TransferError.InvalidSpec }
+    if spec.expected_size is .Some(size) && (size == 0u64 || size > MAX_TRANSFER_BYTES) { fail TransferError.InvalidSpec }
+    normalized_publisher_md5(spec.publisher_md5.clone())?
+}
+
+priv fn transfer_checkpoint_valid(checkpoint: view TransferCheckpoint) -> bool {
+    if checkpoint.schema_version != TRANSFER_SCHEMA || checkpoint.asset_id.is_empty() || !relative_path_is_safe(checkpoint.relative_path) { return false }
+    if checkpoint.bytes_present > MAX_TRANSFER_BYTES { return false }
+    if checkpoint.publisher_md5 is .Some(md5) && !is_md5_hex(md5) { return false }
+    if checkpoint.partial_sha256 is .Some(hash) && !is_sha256_hex(hash) { return false }
+    if checkpoint.final_sha256 is .Some(hash) && !is_sha256_hex(hash) { return false }
+    if checkpoint.validator_kind.is_some() != checkpoint.validator.is_some() { return false }
+    if checkpoint.bytes_present > 0u64 && checkpoint.partial_sha256 is .None { return false }
+    if checkpoint.bytes_present > 0u64 && (checkpoint.state == .Interrupted || checkpoint.state == .Retryable || checkpoint.state == .Transferring) && checkpoint.validator is .None { return false }
+    if checkpoint.expected_size is .Some(expected) && checkpoint.total_size is .Some(total) && expected != total { return false }
+    if checkpoint.total_size is .Some(total) && checkpoint.bytes_present > total { return false }
+    if checkpoint.state == .Verifying || checkpoint.state == .Committed {
+        if checkpoint.final_sha256 is .None { return false }
+    }
+    true
+}
+
+priv fn transfer_checkpoint_matches(checkpoint: view TransferCheckpoint, spec: view TransferSpec, publisher_md5: Option<str>) -> bool {
+    checkpoint.schema_version == TRANSFER_SCHEMA && checkpoint.asset_id == spec.asset_id && checkpoint.relative_path == spec.relative_path && checkpoint.format == spec.format && checkpoint.expected_size == spec.expected_size && checkpoint.publisher_md5 == publisher_md5
+}
+
+priv fn transfer_checkpoint_path(archive: str, asset_id: str) -> str {
+    std.path.join(std.path.join(state_dir_path(archive), "transfers"), "${stable_id_suffix(asset_id)}.json")
+}
+
+priv fn ensure_private_transfer_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError, TransferError } {
+    if std.sys.Fs.exists(path)? {
+        let stat: std.sys.Stat = std.sys.Fs.stat(path)?
+        if stat.kind != std.sys.FileKind.Dir || (stat.mode & 0o077u16) != 0u16 { fail TransferError.UnsafePath }
+    } else {
+        std.sys.Fs.create_dir_mode(path, 0o700u32)?
+    }
+}
+
+priv fn transfer_paths(archive: str, spec: view TransferSpec) -> TransferPaths needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, StateError, TransferError } {
+    ensure_state_directories(archive)?
+    let transfer_root: str = std.path.join(state_dir_path(archive), "transfers")
+    ensure_private_transfer_dir(transfer_root)?
+    let .Some(initial_target) = resolved_destination(archive, spec.relative_path)? else { fail TransferError.UnsafePath }
+    let parent: str = std.path.parent(initial_target)?
+    std.sys.Fs.make_dir_all(parent)?
+    let .Some(target) = resolved_destination(archive, spec.relative_path)? else { fail TransferError.UnsafePath }
+    let suffix: str = stable_id_suffix(spec.asset_id)
+    let private_dir: str = std.path.join(parent, ".hb-transfer-${suffix}")
+    ensure_private_transfer_dir(private_dir)?
+    TransferPaths {
+        target_parent: parent,
+        target,
+        private_dir,
+        part: std.path.join(private_dir, "part"),
+        segment: std.path.join(private_dir, "segment"),
+        headers: std.path.join(private_dir, "headers"),
+        checkpoint: transfer_checkpoint_path(archive, spec.asset_id),
+    }
+}
+
+priv fn transfer_create_private_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError, TransferError } {
+    if std.sys.Fs.exists(path)? {
+        if std.sys.Fs.stat(path)?.kind != std.sys.FileKind.File { fail TransferError.UnsafePath }
+        std.sys.Fs.remove(path)?
+    }
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600u32)?
+    std.sys.Fs.close(move fd)?
+}
+
+priv fn transfer_remove_if_exists(path: str) needs { std.sys.Fs } fails { std.sys.IoError, TransferError } {
+    if std.sys.Fs.exists(path)? {
+        if std.sys.Fs.stat(path)?.kind != std.sys.FileKind.File { fail TransferError.UnsafePath }
+        std.sys.Fs.remove(path)?
+    }
+}
+
+priv fn transfer_save_checkpoint(path: str, checkpoint: view TransferCheckpoint) needs { std.sys.Fs } fails { std.sys.IoError, TransferError } {
+    if !transfer_checkpoint_valid(checkpoint) { fail TransferError.InvalidCheckpoint }
+    let text: str = std.json.encode(checkpoint)
+    if text.len() > MAX_TRANSFER_CHECKPOINT_BYTES { fail TransferError.InvalidCheckpoint }
+    std.sys.Fs.write_durable(path, std.bytes.of_str(text), .Stable)?
+}
+
+priv fn transfer_load_checkpoint(path: str) -> Option<TransferCheckpoint> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, TransferError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    let bytes: std.bytes.Bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_TRANSFER_CHECKPOINT_BYTES)?
+    let text: str = try { bytes.to_str()? } catch { std.Malformed { .. } => fail TransferError.InvalidCheckpoint }
+    let checkpoint: TransferCheckpoint = std.json.decode<TransferCheckpoint>(text)?
+    if !transfer_checkpoint_valid(checkpoint) { fail TransferError.InvalidCheckpoint }
+    Option.Some(checkpoint)
+}
+
+priv fn new_transfer_checkpoint(spec: view TransferSpec, publisher_md5: Option<str>) -> TransferCheckpoint {
+    TransferCheckpoint {
+        schema_version: TRANSFER_SCHEMA,
+        asset_id: spec.asset_id.clone(),
+        relative_path: spec.relative_path.clone(),
+        format: spec.format.clone(),
+        expected_size: spec.expected_size,
+        total_size: spec.expected_size,
+        publisher_md5: publisher_md5.clone(),
+        state: .Planned,
+        bytes_present: 0u64,
+        partial_sha256: .None,
+        validator_kind: .None,
+        validator: .None,
+        final_sha256: .None,
+        last_status: .None,
+    }
+}
+
+priv fn transfer_validator(response: view HttpResponse) -> Option<TransferValidator> {
+    let etag: Option<str> = response_header(response, "etag")
+    if etag is .Some(value) && value.len() >= 2u64 && value.starts_with("\"") && value.ends_with("\"") { return Option.Some(TransferValidator { kind: .ETag, value }) }
+    let modified: Option<str> = response_header(response, "last-modified")
+    if modified is .Some(value) && !value.is_empty() { return Option.Some(TransferValidator { kind: .LastModified, value }) }
+    Option.None
+}
+
+priv fn transfer_accepts_ranges(response: view HttpResponse) -> bool {
+    let .Some(value) = response_header(response, "accept-ranges") else { return false }
+    std.text.ascii_lower_str(value) == "bytes"
+}
+
+priv fn transfer_content_encoding_ok(response: view HttpResponse) -> bool {
+    let .Some(value) = response_header(response, "content-encoding") else { return true }
+    std.text.ascii_lower_str(value) == "identity"
+}
+
+priv fn transfer_u64(value: str) -> Option<u64> {
+    try { Option.Some(std.num.parse_u64(value)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+priv fn transfer_content_length(response: view HttpResponse) -> Option<u64> {
+    let .Some(value) = response_header(response, "content-length") else { return .None }
+    transfer_u64(value)
+}
+
+priv fn transfer_content_range(response: view HttpResponse) -> Option<ContentRange> {
+    let .Some(value) = response_header(response, "content-range") else { return .None }
+    if !value.starts_with("bytes ") { return .None }
+    let slash: u64 = try { value.find("/")? } catch { std.NotFound { .. } => return .None }
+    let dash: u64 = try { value.find("-")? } catch { std.NotFound { .. } => return .None }
+    if dash <= 6u64 || slash <= dash + 1u64 || slash + 1u64 >= value.len() { return .None }
+    let start: Option<u64> = transfer_u64(value[6u64..dash].clone())
+    let end: Option<u64> = transfer_u64(value[dash + 1u64..slash].clone())
+    let total: Option<u64> = transfer_u64(value[slash + 1u64..].clone())
+    let .Some(start_value) = start else { return .None }
+    let .Some(end_value) = end else { return .None }
+    let .Some(total_value) = total else { return .None }
+    if end_value < start_value || end_value >= total_value { return .None }
+    Option.Some(ContentRange { start: start_value, end: end_value, total: total_value })
+}
+
+priv fn transfer_response_validator_matches(checkpoint: view TransferCheckpoint, response: view HttpResponse) -> bool {
+    let .Some(kind) = checkpoint.validator_kind else { return false }
+    let .Some(expected) = checkpoint.validator else { return false }
+    let actual: Option<str> = if kind == .ETag { response_header(response, "etag") } else { response_header(response, "last-modified") }
+    actual == Option.Some(expected.clone())
+}
+
+priv fn transfer_hash_prefix(path: str, length: u64) -> FileDigest needs { std.sys.Fs } fails { std.sys.IoError, TransferError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow, 0u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.size(fd)? < length { fail TransferError.InvalidCheckpoint }
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(TRANSFER_BUFFER_BYTES)
+    let hash: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let offset: u64 = 0u64
+    loop {
+        if offset == length { break () }
+        buffer.clear()
+        let want: u64 = std.num.min(TRANSFER_BUFFER_BYTES, length - offset)
+        let got: u64 = std.sys.Fs.read_at(fd, offset, want, mut buffer)?
+        if got == 0u64 { fail TransferError.InvalidCheckpoint }
+        hash.update(buffer.view_of())
+        offset += got
+    }
+    FileDigest { size_bytes: length, sha256: std.enc.hex_str(hash.finish()) }
+}
+
+priv fn transfer_truncate(path: str, length: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteNoFollow, 0u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.truncate(fd, length)?
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn transfer_reconcile_partial(paths: view TransferPaths, mut checkpoint: TransferCheckpoint) needs { std.sys.Fs } fails { std.sys.IoError, TransferError } {
+    let resumable_state: bool = checkpoint.state == .Interrupted || checkpoint.state == .Retryable || checkpoint.state == .Transferring
+    if !resumable_state || checkpoint.bytes_present == 0u64 || checkpoint.validator is .None || checkpoint.partial_sha256 is .None {
+        transfer_remove_if_exists(paths.part)?
+        checkpoint.state = .Planned
+        checkpoint.bytes_present = 0u64
+        checkpoint.partial_sha256 = .None
+        checkpoint.validator_kind = .None
+        checkpoint.validator = .None
+        checkpoint.total_size = checkpoint.expected_size
+        checkpoint.final_sha256 = .None
+        transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+        return
+    }
+    if !std.sys.Fs.exists(paths.part)? || std.sys.Fs.stat(paths.part)?.kind != std.sys.FileKind.File {
+        checkpoint.state = .Planned
+        checkpoint.bytes_present = 0u64
+        checkpoint.partial_sha256 = .None
+        checkpoint.validator_kind = .None
+        checkpoint.validator = .None
+        checkpoint.total_size = checkpoint.expected_size
+        checkpoint.final_sha256 = .None
+        transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+        return
+    }
+    let stat: std.sys.Stat = std.sys.Fs.stat(paths.part)?
+    if stat.len < checkpoint.bytes_present {
+        transfer_remove_if_exists(paths.part)?
+        checkpoint.state = .Planned
+        checkpoint.bytes_present = 0u64
+        checkpoint.partial_sha256 = .None
+        checkpoint.validator_kind = .None
+        checkpoint.validator = .None
+        checkpoint.total_size = checkpoint.expected_size
+        checkpoint.final_sha256 = .None
+        transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+        return
+    }
+    let prefix: FileDigest = transfer_hash_prefix(paths.part, checkpoint.bytes_present)?
+    let expected_hash: str = checkpoint.partial_sha256.clone().unwrap_or("")
+    if prefix.sha256 != expected_hash {
+        transfer_remove_if_exists(paths.part)?
+        checkpoint.state = .Planned
+        checkpoint.bytes_present = 0u64
+        checkpoint.partial_sha256 = .None
+        checkpoint.validator_kind = .None
+        checkpoint.validator = .None
+        checkpoint.total_size = checkpoint.expected_size
+        checkpoint.final_sha256 = .None
+        transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+        return
+    }
+    if stat.len > checkpoint.bytes_present { transfer_truncate(paths.part, checkpoint.bytes_present)? }
+    checkpoint.state = .Interrupted
+    checkpoint.last_status = .None
+    transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+}
+
+priv fn transfer_append_file(destination: str, segment: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let destination_fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(destination), .ReadWriteNoFollow, 0u32)?
+    defer std.sys.Fs.close_quiet(move destination_fd)
+    let segment_fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(segment), .ReadNonBlockNoFollow, 0u32)?
+    defer std.sys.Fs.close_quiet(move segment_fd)
+    let offset: u64 = std.sys.Fs.size(destination_fd)?
+    let initial: u64 = offset
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.with_capacity(TRANSFER_BUFFER_BYTES)
+    loop {
+        buffer.clear()
+        let got: u64 = std.sys.Fs.read_some(segment_fd, mut buffer)?
+        if got == 0u64 { break () }
+        std.sys.Fs.write_at(destination_fd, offset, buffer.view_of())?
+        offset += got
+    }
+    std.sys.Fs.sync(destination_fd, .Stable)?
+    offset - initial
+}
+
+priv fn transfer_md5sum(path: str) -> str needs { std.sys.Process } fails { std.sys.IoError, TransferError } {
+    let command: std.sys.Command = std.sys.command("md5sum")
+    std.sys.arg(mut command, "--binary")
+    std.sys.arg(mut command, "--")
+    std.sys.arg(mut command, path)
+    std.sys.timeout(mut command, 300000000000u64)
+    let output: std.sys.Output = std.sys.Process.run_status(command)?
+    if !(output.status is .Code { code: 0u8 }) || output.stdout.len() < 32u64 { fail TransferError.HashToolFailed }
+    let digest: str = std.text.ascii_lower_str(output.stdout[0u64..32u64].clone())
+    if !is_md5_hex(digest) { fail TransferError.HashToolFailed }
+    digest
+}
+
+priv fn transfer_format_signature_valid(path: str, format: str, size: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if size < 8u64 { return false }
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow, 0u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    let head_count: u64 = std.sys.Fs.read_some(fd, mut head)?
+    if format == "pdf" {
+        if head_count < 5u64 || head.byte(0u64) != '%' || head.byte(1u64) != 'P' || head.byte(2u64) != 'D' || head.byte(3u64) != 'F' || head.byte(4u64) != '-' { return false }
+        let tail: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+        let tail_start: u64 = if size > 16u64 { size - 16u64 } else { 0u64 }
+        std.sys.Fs.read_at(fd, tail_start, size - tail_start, mut tail)?
+        let tail_text: str = std.text.from_utf8_lossy(tail.view_of())
+        return tail_text.contains("%%EOF")
+    }
+    head_count >= 4u64 && head.byte(0u64) == 'P' && head.byte(1u64) == 'K' && head.byte(2u64) == 3u8 && head.byte(3u64) == 4u8
+}
+
+priv fn transfer_quarantine(paths: view TransferPaths) needs { std.sys.Fs } fails { std.sys.IoError, TransferError } {
+    let quarantine: str = std.path.join(paths.private_dir, "mismatch")
+    if std.sys.Fs.exists(paths.part)? {
+        if std.sys.Fs.exists(quarantine)? { fail TransferError.JournalConflict }
+        std.sys.Fs.rename(paths.part, quarantine)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(paths.private_dir))?
+    }
+}
+priv fn transfer_sync_file(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadNonBlockNoFollow, 0u32)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.sync(fd, .Stable)?
+}
+
+priv fn transfer_mark_integrity_failed(paths: view TransferPaths, mut checkpoint: TransferCheckpoint, move_from_part: bool) -> TransferOutcome needs { std.sys.Fs } fails { std.sys.IoError, TransferError } {
+    checkpoint.state = .IntegrityFailed
+    checkpoint.bytes_present = 0u64
+    checkpoint.partial_sha256 = .None
+    checkpoint.validator_kind = .None
+    checkpoint.validator = .None
+    checkpoint.final_sha256 = .None
+    transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+    if move_from_part {
+        transfer_quarantine(paths)?
+    }
+    TransferOutcome.IntegrityFailed
+}
+
+
+priv fn transfer_add_inventory_artifact(archive: str, spec: view TransferSpec, checkpoint: view TransferCheckpoint, digest: view FileDigest, integrity: IntegrityStatus, existing_id: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, StateError } {
+    let artifact_id: str = if existing_id is .Some(id) { id.clone() } else { "download:${stable_id_suffix(spec.asset_id)}:${digest.sha256}" }
+    let artifact: LocalArtifact = LocalArtifact {
+        artifact_id,
+        asset_id: Option.Some(spec.asset_id.clone()),
+        relative_path: spec.relative_path.clone(),
+        format: spec.format.clone(),
+        size_bytes: digest.size_bytes,
+        sha256: digest.sha256.clone(),
+        verification_status: .LocalOnly,
+        publisher_md5: checkpoint.publisher_md5.clone(),
+        integrity_status: integrity,
+    }
+    let state: Inventory = load_inventory(archive)?
+    let previous_generation: u64 = state.generation
+    let updated: Inventory = inventory_add_local_artifact(move state, artifact)?
+    if updated.generation != previous_generation { save_inventory(archive, updated)? }
+}
+
+priv fn transfer_commit(archive: str, spec: view TransferSpec, paths: view TransferPaths, mut checkpoint: TransferCheckpoint, file_path: str, move_from_part: bool) -> TransferOutcome needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad, StateError, TransferError } {
+    let digest: FileDigest = hash_regular_file(file_path)?
+    if spec.expected_size is .Some(expected) && digest.size_bytes != expected { return transfer_mark_integrity_failed(paths, mut checkpoint, move_from_part)? }
+    if checkpoint.total_size is .Some(total) && digest.size_bytes != total { return transfer_mark_integrity_failed(paths, mut checkpoint, move_from_part)? }
+    let integrity: IntegrityStatus = if checkpoint.publisher_md5 is .Some(expected_md5) {
+        if transfer_md5sum(file_path)? != expected_md5 { return transfer_mark_integrity_failed(paths, mut checkpoint, move_from_part)? }
+        .PublisherVerified
+    } else {
+        .LocalOnly
+    }
+    if !transfer_format_signature_valid(file_path, spec.format, digest.size_bytes)? { return transfer_mark_integrity_failed(paths, mut checkpoint, move_from_part)? }
+    if checkpoint.final_sha256 is .Some(final_sha) && final_sha != digest.sha256 { fail TransferError.JournalConflict }
+    transfer_sync_file(file_path)?
+    checkpoint.state = .Verifying
+    checkpoint.bytes_present = digest.size_bytes
+    checkpoint.partial_sha256 = Option.Some(digest.sha256.clone())
+    checkpoint.final_sha256 = Option.Some(digest.sha256.clone())
+    transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+    if move_from_part {
+        if std.sys.Fs.exists(paths.target)? { fail TransferError.DestinationExists }
+        let .Some(safe_target) = resolved_destination(archive, spec.relative_path)? else { fail TransferError.UnsafePath }
+        std.sys.Fs.rename(paths.part, safe_target)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(paths.target_parent))?
+    }
+    transfer_add_inventory_artifact(archive, spec, checkpoint, digest, integrity, .None)?
+    checkpoint.state = .Committed
+    transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+    TransferOutcome.Committed { relative_path: spec.relative_path.clone(), size_bytes: digest.size_bytes, sha256: digest.sha256, integrity_status: integrity }
+}
+
+priv fn transfer_reconcile_commit(archive: str, spec: view TransferSpec, paths: view TransferPaths, mut checkpoint: TransferCheckpoint) -> TransferOutcome needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad, StateError, TransferError } {
+    if std.sys.Fs.exists(paths.target)? {
+        if std.sys.Fs.stat(paths.target)?.kind != std.sys.FileKind.File { fail TransferError.UnsafePath }
+        return transfer_commit(archive, spec, paths, mut checkpoint, paths.target, false)?
+    }
+    if checkpoint.state == .Committed { fail TransferError.CommittedFileMissing }
+    if std.sys.Fs.exists(paths.part)? {
+        return transfer_commit(archive, spec, paths, mut checkpoint, paths.part, true)?
+    }
+    fail TransferError.CommittedFileMissing
+}
+
+priv fn transfer_checkpoint_for(archive: str, spec: view TransferSpec, paths: view TransferPaths, publisher_md5: Option<str>) -> TransferCheckpoint needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, TransferError } {
+    let found: Option<TransferCheckpoint> = transfer_load_checkpoint(paths.checkpoint)?
+    if found is .Some(checkpoint) {
+        if !transfer_checkpoint_matches(checkpoint, spec, publisher_md5) { fail TransferError.CheckpointMismatch }
+        return checkpoint
+    }
+    let checkpoint: TransferCheckpoint = new_transfer_checkpoint(spec, publisher_md5)
+    transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+    checkpoint
+}
+
+priv fn transfer_status_outcome(status: u16) -> TransferOutcome {
+    if status == 401u16 || status == 403u16 || (status >= 300u16 && status <= 399u16) { return .Blocked { status } }
+    if status == 429u16 { return .RateLimited }
+    .Retryable { status }
+}
+
+priv fn transfer_save_partial(paths: view TransferPaths, mut checkpoint: TransferCheckpoint, validator: TransferValidator, status: u16) -> TransferOutcome needs { std.sys.Fs } fails { std.sys.IoError, TransferError } {
+    transfer_sync_file(paths.part)?
+    let digest: FileDigest = hash_regular_file(paths.part)?
+    checkpoint.state = .Interrupted
+    checkpoint.bytes_present = digest.size_bytes
+    checkpoint.partial_sha256 = Option.Some(digest.sha256)
+    checkpoint.validator_kind = Option.Some(validator.kind)
+    checkpoint.validator = Option.Some(validator.value.clone())
+    checkpoint.final_sha256 = .None
+    checkpoint.last_status = Option.Some(status)
+    transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+    TransferOutcome.Interrupted { bytes_present: digest.size_bytes }
+}
+
+priv fn transfer_handle_200(archive: str, spec: view TransferSpec, paths: view TransferPaths, mut checkpoint: TransferCheckpoint, response: HttpFileResponse, segment_size: u64) -> TransferOutcome needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad, StateError, TransferError } {
+    let head: HttpResponse = HttpResponse { status: 200u16, headers: response.headers.clone(), body: "" }
+    if !transfer_content_encoding_ok(head) { checkpoint.state = .Blocked; checkpoint.last_status = Option.Some(200u16); transfer_save_checkpoint(paths.checkpoint, checkpoint)?; transfer_remove_if_exists(paths.segment)?; return .Blocked { status: 200u16 } }
+    let content_length: Option<u64> = transfer_content_length(head)
+    let known_size: Option<u64> = if spec.expected_size is .Some(size) { Option.Some(size) } else { content_length }
+    if content_length is .Some(length) && segment_size > length || known_size is .Some(size) && segment_size > size {
+        std.sys.Fs.rename(paths.segment, paths.part)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(paths.private_dir))?
+        return transfer_mark_integrity_failed(paths, mut checkpoint, true)?
+    }
+    if response.curl_exit is .Code { code: 63u8 } {
+        transfer_remove_if_exists(paths.segment)?
+        return transfer_mark_integrity_failed(paths, mut checkpoint, false)?
+    }
+    if response.curl_exit is .Code { code: 0u8 } && !response.timed_out {
+        if content_length is .Some(length) && segment_size != length || spec.expected_size is .Some(size) && segment_size != size {
+            std.sys.Fs.rename(paths.segment, paths.part)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(paths.private_dir))?
+            return transfer_mark_integrity_failed(paths, mut checkpoint, true)?
+        }
+        std.sys.Fs.rename(paths.segment, paths.part)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(paths.private_dir))?
+        checkpoint.total_size = known_size
+        checkpoint.final_sha256 = .None
+        return transfer_commit(archive, spec, paths, mut checkpoint, paths.part, true)?
+    }
+    let .Some(validator) = transfer_validator(head) else { transfer_remove_if_exists(paths.segment)?; checkpoint.state = .Retryable; transfer_save_checkpoint(paths.checkpoint, checkpoint)?; return .Retryable { status: 200u16 } }
+    if !transfer_accepts_ranges(head) || segment_size == 0u64 { transfer_remove_if_exists(paths.segment)?; checkpoint.state = .Retryable; transfer_save_checkpoint(paths.checkpoint, checkpoint)?; return .Retryable { status: 200u16 } }
+    std.sys.Fs.rename(paths.segment, paths.part)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(paths.private_dir))?
+    checkpoint.total_size = known_size
+    transfer_save_partial(paths, mut checkpoint, validator, 200u16)?
+}
+priv fn transfer_handle_416(archive: str, spec: view TransferSpec, paths: view TransferPaths, mut checkpoint: TransferCheckpoint, response: HttpFileResponse) -> TransferOutcome needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad, StateError, TransferError } {
+    let head: HttpResponse = HttpResponse { status: 416u16, headers: response.headers.clone(), body: "" }
+    let expected_total: Option<u64> = if spec.expected_size is .Some(size) { Option.Some(size) } else { checkpoint.total_size }
+    if expected_total is .Some(total) && checkpoint.bytes_present == total && checkpoint.validator is .Some(_) && transfer_response_validator_matches(checkpoint, head) && std.sys.Fs.exists(paths.part)? {
+        return transfer_commit(archive, spec, paths, mut checkpoint, paths.part, true)?
+    }
+    transfer_remove_if_exists(paths.part)?
+    checkpoint.state = .Planned
+    checkpoint.bytes_present = 0u64
+    checkpoint.partial_sha256 = .None
+    checkpoint.validator_kind = .None
+    checkpoint.validator = .None
+    checkpoint.total_size = checkpoint.expected_size
+    checkpoint.final_sha256 = .None
+    transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+    TransferOutcome.Retryable { status: 416u16 }
+}
+
+
+priv fn transfer_handle_206(archive: str, spec: view TransferSpec, paths: view TransferPaths, mut checkpoint: TransferCheckpoint, response: HttpFileResponse, segment_size: u64) -> TransferOutcome needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.json.Bad, StateError, TransferError } {
+    let head: HttpResponse = HttpResponse { status: 206u16, headers: response.headers.clone(), body: "" }
+    let .Some(range) = transfer_content_range(head) else { transfer_remove_if_exists(paths.segment)?; fail TransferError.RangeMismatch }
+    if range.total > MAX_TRANSFER_BYTES { transfer_remove_if_exists(paths.segment)?; fail TransferError.RangeMismatch }
+    if range.total == 0u64 || range.end < range.start || range.end >= range.total { transfer_remove_if_exists(paths.segment)?; fail TransferError.RangeMismatch }
+    if checkpoint.bytes_present == 0u64 || range.start != checkpoint.bytes_present || !transfer_response_validator_matches(checkpoint, head) { transfer_remove_if_exists(paths.segment)?; fail TransferError.RangeMismatch }
+    if spec.expected_size is .Some(expected) && range.total != expected { transfer_remove_if_exists(paths.segment)?; fail TransferError.RangeMismatch }
+    if checkpoint.total_size is .Some(total) && range.total != total { transfer_remove_if_exists(paths.segment)?; fail TransferError.RangeMismatch }
+    if !transfer_content_encoding_ok(head) { transfer_remove_if_exists(paths.segment)?; fail TransferError.ContentEncoding }
+    let range_size: u64 = range.end - range.start + 1u64
+    if segment_size > range_size { transfer_remove_if_exists(paths.segment)?; fail TransferError.RangeMismatch }
+    let succeeded: bool = response.curl_exit is .Code { code: 0u8 } && !response.timed_out
+    if segment_size == 0u64 || (succeeded && segment_size != range_size) {
+        transfer_remove_if_exists(paths.segment)?
+        checkpoint.state = .Retryable
+        transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+        return .Retryable { status: 206u16 }
+    }
+    if response.curl_exit is .Code { code: 63u8 } { transfer_remove_if_exists(paths.segment)?; fail TransferError.SizeMismatch }
+    let appended: u64 = transfer_append_file(paths.part, paths.segment)?
+    transfer_remove_if_exists(paths.segment)?
+    if appended != segment_size { fail TransferError.JournalConflict }
+    checkpoint.total_size = Option.Some(range.total)
+    checkpoint.state = .Interrupted
+    let digest: FileDigest = hash_regular_file(paths.part)?
+    checkpoint.bytes_present = digest.size_bytes
+    checkpoint.partial_sha256 = Option.Some(digest.sha256)
+    checkpoint.final_sha256 = .None
+    checkpoint.last_status = Option.Some(206u16)
+    transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+    if digest.size_bytes > range.total { fail TransferError.RangeMismatch }
+    if digest.size_bytes == range.total { return transfer_commit(archive, spec, paths, mut checkpoint, paths.part, true)? }
+    TransferOutcome.Interrupted { bytes_present: digest.size_bytes }
+}
+
+priv fn transfer_download(archive: str, spec: view TransferSpec, signed_url: str, mut transport: CurlTransport) -> TransferOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.NotFound, std.json.Bad, StateError, TransportError, TransferError } {
+    let publisher_md5: Option<str> = validate_transfer_spec(spec)?
+    let paths: TransferPaths = transfer_paths(archive, spec)?
+    let lock: std.sys.Fs.Lock = std.sys.Fs.lock_path(paths.checkpoint)?
+    defer lock.release()
+    let checkpoint: TransferCheckpoint = transfer_checkpoint_for(archive, spec, paths, publisher_md5)?
+    if checkpoint.state == .IntegrityFailed { return .IntegrityFailed }
+    if checkpoint.state == .Blocked { return .Blocked { status: checkpoint.last_status.unwrap_or(403u16) } }
+    if checkpoint.state == .Verifying || checkpoint.state == .Committed {
+        return transfer_reconcile_commit(archive, spec, paths, mut checkpoint)?
+    }
+    transfer_reconcile_partial(paths, mut checkpoint)?
+    if std.sys.Fs.exists(paths.target)? {
+        let state: Inventory = load_inventory(archive)?
+        for artifact in state.local_artifacts {
+            if artifact.asset_id == Option.Some(spec.asset_id.clone()) && artifact.relative_path == spec.relative_path {
+                let digest: FileDigest = hash_regular_file(paths.target)?
+                if digest.sha256 == artifact.sha256 && (spec.expected_size is .None || spec.expected_size == Option.Some(digest.size_bytes)) {
+                    let integrity: IntegrityStatus = if publisher_md5 is .Some(expected_md5) {
+                        if transfer_md5sum(paths.target)? != expected_md5 { fail TransferError.DestinationExists }
+                        .PublisherVerified
+                    } else {
+                        artifact.integrity_status
+                    }
+                    if publisher_md5 is .Some(_) {
+                        transfer_add_inventory_artifact(archive, spec, checkpoint, digest, integrity, Option.Some(artifact.artifact_id.clone()))?
+                    }
+                    return TransferOutcome.AlreadyCommitted { relative_path: spec.relative_path.clone(), size_bytes: digest.size_bytes, sha256: digest.sha256.clone(), integrity_status: integrity }
+                }
+                fail TransferError.DestinationExists
+            }
+        }
+        fail TransferError.DestinationExists
+    }
+    let headers: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    if checkpoint.bytes_present > 0u64 {
+        headers.push(HttpHeader { name: "Range", value: "bytes=${checkpoint.bytes_present}-" })
+        let .Some(validator) = checkpoint.validator else { fail TransferError.InvalidCheckpoint }
+        headers.push(HttpHeader { name: "If-Range", value: validator.clone() })
+    }
+    let request: HttpRequest = HttpRequest { method: .Get, url: signed_url.clone(), headers, body: .None, use_session: false }
+    transfer_create_private_file(paths.segment)?
+    transfer_create_private_file(paths.headers)?
+    checkpoint.state = .Transferring
+    checkpoint.last_status = .None
+    transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+    let max_bytes: u64 = spec.expected_size.unwrap_or(MAX_TRANSFER_BYTES)
+    let response: HttpFileResponse = curl_download(mut transport, request, paths.segment, paths.headers, max_bytes)?
+    let segment_size: u64 = if std.sys.Fs.exists(paths.segment)? { std.sys.Fs.stat(paths.segment)?.len } else { 0u64 }
+    let .Some(status) = response.status else {
+        transfer_remove_if_exists(paths.segment)?
+        checkpoint.state = .Retryable
+        transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+        return .Retryable { status: 0u16 }
+    }
+    checkpoint.last_status = Option.Some(status)
+    if status == 200u16 { return transfer_handle_200(archive, spec, paths, mut checkpoint, response, segment_size)? }
+    if status == 416u16 { return transfer_handle_416(archive, spec, paths, mut checkpoint, response)? }
+    if status == 206u16 { return transfer_handle_206(archive, spec, paths, mut checkpoint, response, segment_size)? }
+    transfer_remove_if_exists(paths.segment)?
+    if status == 401u16 || status == 403u16 || (status >= 300u16 && status <= 399u16) {
+        checkpoint.state = .Blocked
+        transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+        return .Blocked { status }
+    }
+    if status == 429u16 {
+        checkpoint.state = .Retryable
+        transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+        return .RateLimited
+    }
+    checkpoint.state = .Retryable
+    transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+    transfer_status_outcome(status)
+}

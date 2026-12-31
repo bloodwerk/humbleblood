@@ -1,0 +1,175 @@
+namespace humbleblood
+
+const TEST_HASH_A: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const TEST_HASH_B: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+fn test_asset(id: str, format: str, size: Option<u64>, hash: Option<str>) -> PlanAsset {
+    PlanAsset {
+        asset_id: id.clone(),
+        revision: 1u64,
+        relative_path: "books/${id}.${format}",
+        format: format.clone(),
+        platform: "linux-x64",
+        size_bytes: size,
+        publisher_sha256: hash.clone(),
+        available: true,
+    }
+}
+
+fn test_local(id: str, revision: u64, path: str, size: u64, hash: Option<str>, status: ArtifactStatus, partial: bool) -> PlanLocal {
+    PlanLocal {
+        asset_id: id.clone(),
+        revision,
+        relative_path: path.clone(),
+        size_bytes: size,
+        sha256: hash.clone(),
+        status,
+        partial,
+    }
+}
+
+fn empty_locals() -> Vec<PlanLocal> { Vec.new<PlanLocal>() }
+fn empty_observations() -> Vec<PathObservation> { Vec.new<PathObservation>() }
+fn no_filter() -> PlanFilter { PlanFilter { formats: Vec.new<str>(), platforms: Vec.new<str>() } }
+fn md5_test_asset() -> PlanAsset {
+    PlanAsset { asset_id: "md5-book", revision: 1u64, relative_path: "books/md5-book.epub", format: "epub", platform: "ebook", size_bytes: Option.Some(8u64), publisher_sha256: Option.None, publisher_md5: Option.Some("0123456789abcdef0123456789abcdef"), available: true }
+}
+
+test "planner applies filters and sorts known sizes before unknown sizes deterministically" {
+    let assets: Vec<PlanAsset> = Vec.new<PlanAsset>()
+    assets.push(test_asset("z-large", "epub", Option.Some(20u64), Option.None))
+    assets.push(test_asset("pdf-only", "pdf", Option.Some(1u64), Option.None))
+    assets.push(test_asset("a-small", "epub", Option.Some(10u64), Option.None))
+    assets.push(test_asset("m-unknown", "epub", Option.None, Option.None))
+    let filters: Vec<str> = Vec.new<str>()
+    filters.push("epub")
+    let selected: PlanFilter = PlanFilter { formats: filters, platforms: Vec.new<str>() }
+
+    let first: Vec<PlanAction> = plan_backup(assets, empty_locals(), empty_observations(), selected)
+    let reordered: Vec<PlanAsset> = Vec.new<PlanAsset>()
+    reordered.push(test_asset("m-unknown", "epub", Option.None, Option.None))
+    reordered.push(test_asset("a-small", "epub", Option.Some(10u64), Option.None))
+    reordered.push(test_asset("z-large", "epub", Option.Some(20u64), Option.None))
+    reordered.push(test_asset("pdf-only", "pdf", Option.Some(1u64), Option.None))
+    let second: Vec<PlanAction> = plan_backup(reordered, empty_locals(), empty_observations(), selected)
+
+    assert first == second
+    assert first.len() == 3u64
+    assert first[0].asset_id == "a-small"
+    assert first[1].asset_id == "z-large"
+    assert first[2].asset_id == "m-unknown"
+}
+
+test "planner deduplicates only identical valid publisher hash and size" {
+    let assets: Vec<PlanAsset> = Vec.new<PlanAsset>()
+    assets.push(test_asset("book-b", "epub", Option.Some(8u64), Option.Some(TEST_HASH_A)))
+    assets.push(test_asset("book-c", "epub", Option.Some(8u64), Option.None))
+    assets.push(test_asset("book-d", "epub", Option.Some(9u64), Option.Some(TEST_HASH_A)))
+    assets.push(test_asset("book-a", "epub", Option.Some(8u64), Option.Some(TEST_HASH_A)))
+    let plan: Vec<PlanAction> = plan_backup(assets, empty_locals(), empty_observations(), no_filter())
+
+    assert plan.len() == 4u64
+    assert plan[0].asset_id == "book-a"
+    assert plan[0].action == .DownloadMissing
+    assert plan[1].asset_id == "book-c"
+    assert plan[1].action == .DownloadMissing
+    assert plan[2].asset_id == "book-d"
+    assert plan[2].action == .DownloadMissing
+    assert plan[3].asset_id == "book-b"
+    assert plan[3].action == .ReuseContent
+    assert plan[3].reuse_asset_id == Option.Some("book-a")
+}
+
+test "planner preserves old revisions and reviews changed current revisions" {
+    let new_asset: PlanAsset = PlanAsset {
+        asset_id: "edition",
+        revision: 2u64,
+        relative_path: "books/edition-r2.epub",
+        format: "epub",
+        platform: "linux-x64",
+        size_bytes: Option.Some(12u64),
+        publisher_sha256: Option.Some(TEST_HASH_B),
+        available: true,
+    }
+    let old: Vec<PlanLocal> = Vec.new<PlanLocal>()
+    old.push(test_local("edition", 1u64, "books/edition-r1.epub", 7u64, Option.Some(TEST_HASH_A), .LocalOnly, false))
+    let plan: Vec<PlanAction> = plan_backup([new_asset], old, empty_observations(), no_filter())
+    assert plan[0].action == .DownloadMissing
+    assert plan[0].relative_path == "books/edition-r2.epub"
+
+    let changed: Vec<PlanLocal> = Vec.new<PlanLocal>()
+    changed.push(test_local("edition", 2u64, "books/edition-r2.epub", 11u64, Option.Some(TEST_HASH_A), .Changed, false))
+    let current: Vec<PlanAsset> = Vec.new<PlanAsset>()
+    current.push(PlanAsset { asset_id: "edition", revision: 2u64, relative_path: "books/edition-r2.epub", format: "epub", platform: "linux-x64", size_bytes: Option.Some(12u64), publisher_sha256: Option.Some(TEST_HASH_B), available: true })
+    let review: Vec<PlanAction> = plan_backup(current, changed, empty_observations(), no_filter())
+    assert review[0].action == .ReviewChanged
+}
+
+test "planner skips publisher-md5-verified locals and reviews corrupt or unverified ones" {
+    let verified: Vec<PlanLocal> = Vec.new<PlanLocal>()
+    verified.push(PlanLocal { asset_id: "md5-book", revision: 1u64, relative_path: "books/md5-book.epub", size_bytes: 8u64, sha256: Option.Some(TEST_HASH_A), status: .LocalOnly, partial: false, publisher_md5: Option.Some("0123456789abcdef0123456789abcdef"), integrity_status: .PublisherVerified })
+    let skip: Vec<PlanAction> = plan_backup([md5_test_asset()], verified, empty_observations(), no_filter())
+    assert skip[0].action == .SkipVerified
+
+    let unverified: Vec<PlanLocal> = Vec.new<PlanLocal>()
+    unverified.push(PlanLocal { asset_id: "md5-book", revision: 1u64, relative_path: "books/md5-book.epub", size_bytes: 8u64, sha256: Option.Some(TEST_HASH_A), status: .LocalOnly, partial: false, publisher_md5: Option.Some("0123456789abcdef0123456789abcdef"), integrity_status: .LocalOnly })
+    let verify: Vec<PlanAction> = plan_backup([md5_test_asset()], unverified, empty_observations(), no_filter())
+    assert verify[0].action == .VerifyLocal
+
+    let corrupt: Vec<PlanLocal> = Vec.new<PlanLocal>()
+    corrupt.push(PlanLocal { asset_id: "md5-book", revision: 1u64, relative_path: "books/md5-book.epub", size_bytes: 8u64, sha256: Option.Some(TEST_HASH_A), status: .LocalOnly, partial: false, publisher_md5: Option.Some("0123456789abcdef0123456789abcdef"), integrity_status: .Corrupt })
+    let review: Vec<PlanAction> = plan_backup([md5_test_asset()], corrupt, empty_observations(), no_filter())
+    assert review[0].action == .ReviewChanged
+}
+
+test "planner recognizes matching observations and refuses destination collisions" {
+    let target: PlanAsset = PlanAsset { asset_id: "observed", revision: 1u64, relative_path: "books/observed.epub", format: "epub", platform: "linux-x64", size_bytes: Option.Some(8u64), publisher_sha256: Option.Some(TEST_HASH_A), available: false }
+    let observations: Vec<PathObservation> = Vec.new<PathObservation>()
+    observations.push(PathObservation { relative_path: "books/observed.epub", kind: .Regular, size_bytes: Option.Some(8u64), sha256: Option.Some(TEST_HASH_A) })
+    let verified: Vec<PlanAction> = plan_backup([target], empty_locals(), observations, no_filter())
+    assert verified[0].action == .SkipVerified
+    let missing_local: Vec<PlanLocal> = Vec.new<PlanLocal>()
+    missing_local.push(test_local("observed", 1u64, "books/observed.epub", 7u64, Option.None, .Missing, false))
+    let restored_observation: Vec<PathObservation> = Vec.new<PathObservation>()
+    restored_observation.push(PathObservation { relative_path: "books/observed.epub", kind: .Regular, size_bytes: Option.Some(8u64), sha256: Option.Some(TEST_HASH_A) })
+    let restored: Vec<PlanAction> = plan_backup([PlanAsset { asset_id: "observed", revision: 1u64, relative_path: "books/observed.epub", format: "epub", platform: "linux-x64", size_bytes: Option.Some(8u64), publisher_sha256: Option.Some(TEST_HASH_A), available: true }], missing_local, restored_observation, no_filter())
+    assert restored[0].action == .SkipVerified
+
+
+    let collisions: Vec<PlanAsset> = Vec.new<PlanAsset>()
+    collisions.push(PlanAsset { asset_id: "left", revision: 1u64, relative_path: "Books/shared.epub", format: "epub", platform: "linux-x64", size_bytes: Option.Some(4u64), publisher_sha256: Option.None, available: true })
+    collisions.push(PlanAsset { asset_id: "right", revision: 1u64, relative_path: "books/SHARED.epub", format: "epub", platform: "linux-x64", size_bytes: Option.Some(5u64), publisher_sha256: Option.None, available: true })
+    let conflicts: Vec<PlanAction> = plan_backup(collisions, empty_locals(), empty_observations(), no_filter())
+    assert conflicts.len() == 2u64
+    assert conflicts[0].action == .Conflict
+    assert conflicts[1].action == .Conflict
+}
+
+test "planner resumes matching partials and leaves unverified existing files for review" {
+    let asset: PlanAsset = PlanAsset { asset_id: "partial", revision: 1u64, relative_path: "books/partial.epub", format: "epub", platform: "linux-x64", size_bytes: Option.Some(100u64), publisher_sha256: Option.Some(TEST_HASH_A), available: true }
+    let locals: Vec<PlanLocal> = Vec.new<PlanLocal>()
+    locals.push(test_local("partial", 1u64, "books/partial.epub", 25u64, Option.None, .Missing, true))
+    let resumed: Vec<PlanAction> = plan_backup([asset], locals, empty_observations(), no_filter())
+    assert resumed[0].action == .ResumePartial
+
+    let unknown: PlanAsset = PlanAsset { asset_id: "unknown-hash", revision: 1u64, relative_path: "books/unknown.epub", format: "epub", platform: "linux-x64", size_bytes: Option.Some(5u64), publisher_sha256: Option.None, available: true }
+    let existing: Vec<PathObservation> = Vec.new<PathObservation>()
+    existing.push(PathObservation { relative_path: "books/unknown.epub", kind: .Regular, size_bytes: Option.Some(5u64), sha256: Option.None })
+    let verify: Vec<PlanAction> = plan_backup([unknown], empty_locals(), existing, no_filter())
+    assert verify[0].action == .VerifyLocal
+}
+
+test "backup dry-run reports cached scan state and accepted format filters" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-dryrun")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let state: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: 4u64, last_scan_at: Option.None, assets: Vec.new<AssetRevision>(), local_artifacts: Vec.new<LocalArtifact>() }
+        let filters: Vec<str> = parse_backup_formats(Option.Some("PDF,epub,pdf"))?
+        let report: BackupDryRun = backup_dry_run(root, state, filters)?
+        assert report.scan_state == "never_scanned"
+        assert report.generation == 4u64
+        assert report.formats.len() == 2u64
+        assert report.actions.is_empty()
+    }
+}

@@ -1,0 +1,509 @@
+namespace humbleblood
+
+const MOCK_ACTION_A: str = "70aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01"
+const MOCK_ACTION_B: str = "70bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb02"
+const MOCK_NOW: u64 = 1798855445u64
+const MOCK_EXPIRY: str = "2027-01-02T03:04:05.000Z"
+
+fn mock_rsc_page(payload: str) -> str {
+    let html: str = "<html><body>"
+    let start: u64 = 0u64
+    while start < payload.len() {
+        let end: u64 = std.num.min<u64>(payload.len(), start + 23u64)
+        let literal: str = std.json.encode(payload[start..end].clone())
+        html.push("<script>self.__next_f.push([1,")
+        html.push(literal)
+        html.push("])</script>")
+        start = end
+    }
+    html.push("<script src=\"/_next/static/chunks/app.js\"></script></body></html>")
+    html
+}
+
+fn mock_script(action_id: str) -> str {
+    let js: str = "var r=(0,x.createServerReference)(\""
+    js.push(action_id)
+    js.push("\",x.callServer,void 0,x.findSourceMapURL,\"getSignedUrlsForEntitlements\");")
+    js
+}
+
+fn mock_item(item_id: str, href: str) -> str {
+    let json: str = "{\"id\":\""
+    json.push(item_id)
+    json.push("\",\"title\":\"Bundle ")
+    json.push(item_id)
+    json.push("\",\"itemType\":\"content-entitlement\",\"href\":\"")
+    json.push(href)
+    json.push("\"}")
+    json
+}
+
+fn mock_library_page(items_json: str) -> str {
+    let payload: str = "1:\"$$Sreact.fragment\"\n3:{\"items\":["
+    payload.push(items_json)
+    payload.push("]}\n")
+    mock_rsc_page(payload)
+}
+
+fn mock_file_json(filename: str, size: u64, md5: str) -> str {
+    let json: str = "{\"name\":\"EPUB\",\"fileSize\":"
+    json.push(std.text.show(size))
+    json.push(",\"md5\":\"")
+    json.push(md5)
+    json.push("\",\"url\":{\"web\":\"")
+    json.push(filename)
+    json.push("\"}}")
+    json
+}
+
+fn mock_book_json(book_id: str, title: str, key: str, files_json: str) -> str {
+    let json: str = "{\"id\":\""
+    json.push(book_id)
+    json.push("\",\"title\":\"")
+    json.push(title)
+    json.push("\",\"type\":\"download_drm_free\",\"downloads\":[{\"key\":\"")
+    json.push(key)
+    json.push("\",\"platform\":\"ebook\",\"downloadStruct\":[")
+    json.push(files_json)
+    json.push("]}]}")
+    json
+}
+
+fn mock_purchase_page(product_id: str, purchase_title: str, books_json: str) -> str {
+    let payload: str = "1:\"$$Sreact.fragment\"\n3:{\"productEntitlementId\":\""
+    payload.push(product_id)
+    payload.push("\",\"userLibraryItem\":{\"title\":\"")
+    payload.push(purchase_title)
+    payload.push("\",\"entitlements\":{\"downloads\":[")
+    payload.push(books_json)
+    payload.push("]}}}\n")
+    mock_rsc_page(payload)
+}
+
+fn mock_two_file_reply(expiry: str) -> str {
+    let reply: str = "0:{\"a\":\"$@1\"}\n1:{\"ok\":true,\"data\":{\"signedUrls\":{\"fakebook\":{\"fakebook_ebook\":{\"fakebook.epub\":\"https://cdn.humble.test/signed/f1?sig=aa\",\"fakebook.cbz\":\"https://cdn.humble.test/signed/f2?sig=bb\"}}},\"expiresAt\":\""
+    reply.push(expiry)
+    reply.push("\"}}\n")
+    reply
+}
+
+fn mock_payload(tag: str) -> str fails { std.Malformed } {
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    bytes.push_byte(0x50u8)
+    bytes.push_byte(0x4bu8)
+    bytes.push_byte(3u8)
+    bytes.push_byte(4u8)
+    bytes.push_str("synthetic body ")
+    bytes.push_str(tag)
+    bytes.to_str()?
+}
+
+fn mock_md5(body: str) -> str {
+    std.enc.hex_str(std.crypto.md5(std.bytes.of_str(body).view_of()))
+}
+
+fn mock_response(status: u16, body: str) -> HttpResponse {
+    HttpResponse { status, headers: Vec.new<HttpHeader>(), body: body.clone() }
+}
+
+fn mock_policy(move allowed: Vec<str>) -> TransportPolicy {
+    TransportPolicy {
+        allowed_https_hosts: allowed,
+        session_host: Option.Some("humble.test"),
+        allow_loopback_http: false,
+        connect_timeout_seconds: 15u64,
+        request_timeout_seconds: 60u64,
+        max_response_bytes: DEFAULT_HTTP_RESPONSE_BYTES,
+        min_interval_ns: 0u64,
+    }
+}
+
+fn mock_cdn_policy() -> TransportPolicy {
+    let allowed: Vec<str> = Vec.new<str>()
+    allowed.push("humble.test")
+    allowed.push("cdn.humble.test")
+    mock_policy(allowed)
+}
+
+fn mock_site_only_policy() -> TransportPolicy {
+    let allowed: Vec<str> = Vec.new<str>()
+    allowed.push("humble.test")
+    mock_policy(allowed)
+}
+
+fn mock_cookie() -> SessionCookie fails { SessionError } {
+    let input: Vec<u8> = std.bytes.of_str("ory_session_test=synthetic-secret")
+    parse_session_cookie(input.view_of())?
+}
+
+fn mock_book_files(body_epub: str, body_cbz: str) -> str {
+    let files: str = mock_file_json("fakebook.epub", body_epub.len(), mock_md5(body_epub))
+    files.push(",")
+    files.push(mock_file_json("fakebook.cbz", body_cbz.len(), mock_md5(body_cbz)))
+    files
+}
+
+test "mocked scan signs just in time once per entitlement and repeat backup downloads nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-mockrun")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let body_epub: str = mock_payload("epub")?
+        let body_cbz: str = mock_payload("cbz")?
+        let cookie: SessionCookie = mock_cookie()?
+        defer clear_session_cookie(move cookie)
+
+        let routes: Vec<MockRoute> = Vec.new<MockRoute>()
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library", response: mock_response(200u16, mock_library_page(mock_item("entitlement-1", "/home/library/purchase-1"))) })
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library/purchase-1", response: mock_response(200u16, mock_purchase_page("product-1", "Buy Bundle", mock_book_json("book-1", "Fake Book", "fakebook_ebook", mock_book_files(body_epub, body_cbz)))) })
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/_next/static/chunks/app.js", response: mock_response(200u16, mock_script(MOCK_ACTION_A)) })
+        routes.push(MockRoute { method: .Post, url: "https://humble.test/home/library/purchase-1", response: mock_response(200u16, mock_two_file_reply(MOCK_EXPIRY)) })
+        routes.push(MockRoute { method: .Get, url: "https://cdn.humble.test/signed/f1?sig=aa", response: mock_response(200u16, body_epub) })
+        routes.push(MockRoute { method: .Get, url: "https://cdn.humble.test/signed/f2?sig=bb", response: mock_response(200u16, body_cbz) })
+        let provider: MockProvider = mock_provider(mock_cdn_policy(), routes)
+
+        let (state_one, report_one) = mocked_backup_run(mut provider, archive, "humble.test", Option.Some(cookie), empty_inventory(), Vec.new<str>(), MOCK_NOW)?
+        assert report_one.scan_complete
+        assert report_one.downloaded == 2u64
+        assert report_one.integrity_failures == 0u64
+        assert report_one.signed == 1u64
+        assert state_one.local_artifacts.len() == 2u64
+        for artifact in state_one.local_artifacts {
+            assert artifact.integrity_status == .PublisherVerified
+        }
+
+        let signed_use_session: bool = false
+        let signed_action: Option<str> = .None
+        let cdn_cookie_free: bool = true
+        let cdn_hits: u64 = 0u64
+        for record in provider.records {
+            if record.method == .Post {
+                signed_use_session = record.use_session
+                signed_action = record.next_action.clone()
+            }
+            if record.url.starts_with("https://cdn.humble.test/") {
+                cdn_hits += 1u64
+                if record.use_session { cdn_cookie_free = false }
+            }
+        }
+        assert signed_use_session
+        assert signed_action == Option.Some(MOCK_ACTION_A)
+        assert cdn_cookie_free
+        assert cdn_hits == 2u64
+
+        let repeat_routes: Vec<MockRoute> = Vec.new<MockRoute>()
+        repeat_routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library", response: mock_response(200u16, mock_library_page(mock_item("entitlement-1", "/home/library/purchase-1"))) })
+        repeat_routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library/purchase-1", response: mock_response(200u16, mock_purchase_page("product-1", "Buy Bundle", mock_book_json("book-1", "Fake Book", "fakebook_ebook", mock_book_files(body_epub, body_cbz)))) })
+        let repeat_provider: MockProvider = mock_provider(mock_cdn_policy(), repeat_routes)
+
+        let (state_two, report_two) = mocked_backup_run(mut repeat_provider, archive, "humble.test", Option.Some(cookie), load_inventory(archive)?, Vec.new<str>(), MOCK_NOW + 60u64)?
+        assert report_two.downloaded == 0u64
+        assert report_two.signed == 0u64
+        assert state_two.local_artifacts.len() == 2u64
+        let redownload: u64 = 0u64
+        let skip_verified: u64 = 0u64
+        for action in report_two.plan {
+            if action.action == .DownloadMissing || action.action == .ResumePartial { redownload += 1u64 }
+            if action.action == .SkipVerified { skip_verified += 1u64 }
+        }
+        assert redownload == 0u64
+        assert skip_verified == 2u64
+        for record in repeat_provider.records {
+            assert record.method == .Get
+            assert record.use_session
+            assert record.url.starts_with("https://humble.test/home/library")
+        }
+    }
+}
+
+test "signing denial is terminal and stops the run before any download" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-denied")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let body: str = mock_payload("denied")?
+        let cookie: SessionCookie = mock_cookie()?
+        defer clear_session_cookie(move cookie)
+
+        let routes: Vec<MockRoute> = Vec.new<MockRoute>()
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library", response: mock_response(200u16, mock_library_page(mock_item("entitlement-1", "/home/library/purchase-1"))) })
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library/purchase-1", response: mock_response(200u16, mock_purchase_page("product-1", "Buy Bundle", mock_book_json("book-1", "Fake Book", "fakebook_ebook", mock_file_json("fakebook.epub", body.len(), mock_md5(body))))) })
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/_next/static/chunks/app.js", response: mock_response(200u16, mock_script(MOCK_ACTION_A)) })
+        routes.push(MockRoute { method: .Post, url: "https://humble.test/home/library/purchase-1", response: mock_response(403u16, "") })
+        let provider: MockProvider = mock_provider(mock_cdn_policy(), routes)
+
+        let failed: bool = try {
+            let (_state, _report) = mocked_backup_run(mut provider, archive, "humble.test", Option.Some(cookie), empty_inventory(), Vec.new<str>(), MOCK_NOW)?
+            false
+        } catch { DiscoveryError.Denied => true, error => fail error }
+        assert failed
+        assert provider.records.len() == 4u64
+        let state: Inventory = load_inventory(archive)?
+        assert state.local_artifacts.is_empty()
+    }
+}
+
+test "logged-out markers are terminal authentication denials" {
+    provide { std.sys.Host } {
+        let cookie: SessionCookie = mock_cookie()?
+        defer clear_session_cookie(move cookie)
+
+        let raw_routes: Vec<MockRoute> = Vec.new<MockRoute>()
+        raw_routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library", response: mock_response(200u16, "{\"logged_in\":false}") })
+        let raw_provider: MockProvider = mock_provider(mock_cdn_policy(), raw_routes)
+        let raw_denied: bool = try {
+            let _scan: ScanReport = scan_library(mut raw_provider, "humble.test", Option.Some(cookie))?
+            false
+        } catch { DiscoveryError.Denied => true, error => fail error }
+        assert raw_denied
+
+        let escaped_routes: Vec<MockRoute> = Vec.new<MockRoute>()
+        escaped_routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library", response: mock_response(200u16, "1:\"\\\"logged_in\\\":false\"") })
+        let escaped_provider: MockProvider = mock_provider(mock_cdn_policy(), escaped_routes)
+        let escaped_denied: bool = try {
+            let _scan: ScanReport = scan_library(mut escaped_provider, "humble.test", Option.Some(cookie))?
+            false
+        } catch { DiscoveryError.Denied => true, error => fail error }
+        assert escaped_denied
+    }
+}
+
+test "stale signing action is rediscovered once with the new id and then fails closed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-stale")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let body: str = mock_payload("stale")?
+        let cookie: SessionCookie = mock_cookie()?
+        defer clear_session_cookie(move cookie)
+        let purchase_page: str = mock_purchase_page("product-1", "Buy Bundle", mock_book_json("book-1", "Fake Book", "fakebook_ebook", mock_file_json("fakebook.epub", body.len(), mock_md5(body))))
+
+        let routes: Vec<MockRoute> = Vec.new<MockRoute>()
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library", response: mock_response(200u16, mock_library_page(mock_item("entitlement-1", "/home/library/purchase-1"))) })
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library/purchase-1", response: mock_response(200u16, purchase_page) })
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/_next/static/chunks/app.js", response: mock_response(200u16, mock_script(MOCK_ACTION_A)) })
+        routes.push(MockRoute { method: .Post, url: "https://humble.test/home/library/purchase-1", response: mock_response(404u16, "<html>stale</html>") })
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/_next/static/chunks/app.js", response: mock_response(200u16, mock_script(MOCK_ACTION_B)) })
+        routes.push(MockRoute { method: .Post, url: "https://humble.test/home/library/purchase-1", response: mock_response(200u16, mock_two_file_reply(MOCK_EXPIRY)) })
+        routes.push(MockRoute { method: .Get, url: "https://cdn.humble.test/signed/f1?sig=aa", response: mock_response(200u16, body) })
+        let provider: MockProvider = mock_provider(mock_cdn_policy(), routes)
+
+        let (_state, report) = mocked_backup_run(mut provider, archive, "humble.test", Option.Some(cookie), empty_inventory(), Vec.new<str>(), MOCK_NOW)?
+        assert report.downloaded == 1u64
+        let actions_seen: Vec<Option<str>> = Vec.new<Option<str>>()
+        for record in provider.records {
+            if record.method == .Post { actions_seen.push(record.next_action.clone()) }
+        }
+        assert actions_seen.len() == 2u64
+        assert actions_seen[0] == Option.Some(MOCK_ACTION_A)
+        assert actions_seen[1] == Option.Some(MOCK_ACTION_B)
+    }
+}
+
+test "a second stale signing reply fails closed without a third attempt" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-stale-twice")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let body: str = mock_payload("stale2")?
+        let cookie: SessionCookie = mock_cookie()?
+        defer clear_session_cookie(move cookie)
+        let purchase_page: str = mock_purchase_page("product-1", "Buy Bundle", mock_book_json("book-1", "Fake Book", "fakebook_ebook", mock_file_json("fakebook.epub", body.len(), mock_md5(body))))
+
+        let routes: Vec<MockRoute> = Vec.new<MockRoute>()
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library", response: mock_response(200u16, mock_library_page(mock_item("entitlement-1", "/home/library/purchase-1"))) })
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library/purchase-1", response: mock_response(200u16, purchase_page) })
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/_next/static/chunks/app.js", response: mock_response(200u16, mock_script(MOCK_ACTION_A)) })
+        routes.push(MockRoute { method: .Post, url: "https://humble.test/home/library/purchase-1", response: mock_response(404u16, "<html>stale</html>") })
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/_next/static/chunks/app.js", response: mock_response(200u16, mock_script(MOCK_ACTION_B)) })
+        routes.push(MockRoute { method: .Post, url: "https://humble.test/home/library/purchase-1", response: mock_response(404u16, "<html>stale again</html>") })
+        let provider: MockProvider = mock_provider(mock_cdn_policy(), routes)
+
+        let failed: bool = try {
+            let (_state, _report) = mocked_backup_run(mut provider, archive, "humble.test", Option.Some(cookie), empty_inventory(), Vec.new<str>(), MOCK_NOW)?
+            false
+        } catch { SigningError.MalformedReply => true, error => fail error }
+        assert failed
+        let posts: u64 = 0u64
+        for record in provider.records {
+            if record.method == .Post { posts += 1u64 }
+        }
+        assert posts == 2u64
+    }
+}
+
+test "an unapproved CDN host fails closed before the download and records nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-unapproved")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let archive: str = std.path.join(root, "archive")
+        assert ensure_archive_dir(archive)?
+        let body: str = mock_payload("unapproved")?
+        let cookie: SessionCookie = mock_cookie()?
+        defer clear_session_cookie(move cookie)
+
+        let routes: Vec<MockRoute> = Vec.new<MockRoute>()
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library", response: mock_response(200u16, mock_library_page(mock_item("entitlement-1", "/home/library/purchase-1"))) })
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library/purchase-1", response: mock_response(200u16, mock_purchase_page("product-1", "Buy Bundle", mock_book_json("book-1", "Fake Book", "fakebook_ebook", mock_file_json("fakebook.epub", body.len(), mock_md5(body))))) })
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/_next/static/chunks/app.js", response: mock_response(200u16, mock_script(MOCK_ACTION_A)) })
+        routes.push(MockRoute { method: .Post, url: "https://humble.test/home/library/purchase-1", response: mock_response(200u16, mock_two_file_reply(MOCK_EXPIRY)) })
+        routes.push(MockRoute { method: .Get, url: "https://cdn.humble.test/signed/f1?sig=aa", response: mock_response(200u16, body) })
+        let provider: MockProvider = mock_provider(mock_site_only_policy(), routes)
+
+        let failed: bool = try {
+            let (_state, _report) = mocked_backup_run(mut provider, archive, "humble.test", Option.Some(cookie), empty_inventory(), Vec.new<str>(), MOCK_NOW)?
+            false
+        } catch { TransportError.UnapprovedHost => true, error => fail error }
+        assert failed
+        let state: Inventory = load_inventory(archive)?
+        assert state.local_artifacts.is_empty()
+    }
+}
+
+test "incomplete scans never mark assets unavailable and report incomplete scan state" {
+    provide { std.sys.Host } {
+        let body: str = mock_payload("scan")?
+        let cookie: SessionCookie = mock_cookie()?
+        defer clear_session_cookie(move cookie)
+        let files: str = mock_file_json("fakebook.epub", body.len(), mock_md5(body))
+        let two_items: str = mock_item("entitlement-1", "/home/library/purchase-1")
+        two_items.push(",")
+        two_items.push(mock_item("entitlement-2", "/home/library/purchase-2"))
+        let page_one: str = mock_purchase_page("product-1", "First Bundle", mock_book_json("book-1", "First Book", "fakebook_ebook", files))
+        let page_two: str = mock_purchase_page("product-2", "Second Bundle", mock_book_json("book-2", "Second Book", "fakebook_ebook", files))
+
+        let full_routes: Vec<MockRoute> = Vec.new<MockRoute>()
+        full_routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library", response: mock_response(200u16, mock_library_page(two_items)) })
+        full_routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library/purchase-1", response: mock_response(200u16, page_one) })
+        full_routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library/purchase-2", response: mock_response(200u16, page_two) })
+        let full_provider: MockProvider = mock_provider(mock_cdn_policy(), full_routes)
+        let full_scan: ScanReport = scan_library(mut full_provider, "humble.test", Option.Some(cookie))?
+        assert full_scan.complete
+        assert full_scan.assets.len() == 2u64
+        let (seeded, apply_full) = apply_scan(empty_inventory(), full_scan, MOCK_NOW)?
+        assert apply_full.marked_unavailable == 0u64
+
+        let partial_routes: Vec<MockRoute> = Vec.new<MockRoute>()
+        partial_routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library", response: mock_response(200u16, mock_library_page(two_items)) })
+        partial_routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library/purchase-1", response: mock_response(200u16, page_one) })
+        partial_routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library/purchase-2", response: mock_response(503u16, "") })
+        let partial_provider: MockProvider = mock_provider(mock_cdn_policy(), partial_routes)
+        let partial_scan: ScanReport = scan_library(mut partial_provider, "humble.test", Option.Some(cookie))?
+        assert !partial_scan.complete
+        let (after_partial, apply_partial) = apply_scan(seeded, partial_scan, MOCK_NOW + 60u64)?
+        assert apply_partial.marked_unavailable == 0u64
+        assert apply_partial.held_back == 0u64
+        assert after_partial.assets.len() == 2u64
+        for row in after_partial.assets {
+            assert row.available
+        }
+        assert scan_state_name(after_partial) == "incomplete_scan"
+
+        let one_item: str = mock_item("entitlement-1", "/home/library/purchase-1")
+        let one_routes: Vec<MockRoute> = Vec.new<MockRoute>()
+        one_routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library", response: mock_response(200u16, mock_library_page(one_item)) })
+        one_routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library/purchase-1", response: mock_response(200u16, page_one) })
+        let one_provider: MockProvider = mock_provider(mock_cdn_policy(), one_routes)
+        let one_scan: ScanReport = scan_library(mut one_provider, "humble.test", Option.Some(cookie))?
+        assert one_scan.complete
+        let (after_one, apply_one) = apply_scan(after_partial, one_scan, MOCK_NOW + 120u64)?
+        assert apply_one.marked_unavailable == 1u64
+        assert apply_one.held_back == 0u64
+        assert scan_state_name(after_one) == "inventory_present"
+    }
+}
+
+test "disappearance guard holds back whole purchased bundles and mass removals" {
+    provide { std.sys.Host } {
+        let body: str = mock_payload("guard")?
+        let cookie: SessionCookie = mock_cookie()?
+        defer clear_session_cookie(move cookie)
+        let files: str = mock_file_json("fakebook.epub", body.len(), mock_md5(body))
+        let books: str = mock_book_json("book-1", "First Book", "fakebook_ebook", files)
+        books.push(",")
+        books.push(mock_book_json("book-2", "Second Book", "fakebook_ebook", files))
+        let purchase_page: str = mock_purchase_page("product-1", "Buy Bundle", books)
+
+        let routes: Vec<MockRoute> = Vec.new<MockRoute>()
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library", response: mock_response(200u16, mock_library_page(mock_item("entitlement-1", "/home/library/purchase-1"))) })
+        routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library/purchase-1", response: mock_response(200u16, purchase_page) })
+        let provider: MockProvider = mock_provider(mock_cdn_policy(), routes)
+        let scan: ScanReport = scan_library(mut provider, "humble.test", Option.Some(cookie))?
+        assert scan.assets.len() == 2u64
+        let (seeded, _first) = apply_scan(empty_inventory(), scan, MOCK_NOW)?
+
+        let ids: Vec<str> = Vec.new<str>()
+        let paths: Vec<str> = Vec.new<str>()
+        for row in seeded.assets {
+            ids.push(row.asset_id.clone())
+            paths.push(row.relative_path.clone())
+        }
+        let downloaded: Inventory = seeded
+        for i in 0u64..ids.len() {
+            let artifact: LocalArtifact = LocalArtifact {
+                artifact_id: "local-test-${i}",
+                asset_id: Option.Some(ids[i].clone()),
+                relative_path: paths[i].clone(),
+                format: "epub",
+                size_bytes: body.len(),
+                sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                verification_status: .LocalOnly,
+                publisher_md5: .None,
+                integrity_status: .LocalOnly,
+            }
+            let next: Inventory = inventory_add_local_artifact(move downloaded, artifact)?
+            downloaded = next
+        }
+
+        let empty_routes: Vec<MockRoute> = Vec.new<MockRoute>()
+        empty_routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library", response: mock_response(200u16, mock_library_page("")) })
+        let empty_provider: MockProvider = mock_provider(mock_cdn_policy(), empty_routes)
+        let empty_scan: ScanReport = scan_library(mut empty_provider, "humble.test", Option.Some(cookie))?
+        assert empty_scan.complete
+        assert empty_scan.assets.is_empty()
+        let (after_removal, apply_removal) = apply_scan(downloaded, empty_scan, MOCK_NOW + 60u64)?
+        assert apply_removal.held_back == 2u64
+        assert apply_removal.marked_unavailable == 0u64
+        for row in after_removal.assets {
+            assert row.available
+        }
+
+        let mass_items: str = ""
+        let mass_routes: Vec<MockRoute> = Vec.new<MockRoute>()
+        for i in 0u64..11u64 {
+            if i > 0u64 { mass_items.push(",") }
+            let suffix: str = std.text.show(i)
+            let href: str = "/home/library/purchase-"
+            href.push(suffix)
+            mass_items.push(mock_item("entitlement-x", href))
+            let page: str = mock_purchase_page("product-x", "Bundle X", mock_book_json("book-x", "Same Book", "fakebook_ebook", files))
+            let url: str = "https://humble.test"
+            url.push(href)
+            mass_routes.push(MockRoute { method: .Get, url, response: mock_response(200u16, page) })
+        }
+        mass_routes.push(MockRoute { method: .Get, url: "https://humble.test/home/library", response: mock_response(200u16, mock_library_page(mass_items)) })
+        let many_provider: MockProvider = mock_provider(mock_cdn_policy(), mass_routes)
+        let many_scan: ScanReport = scan_library(mut many_provider, "humble.test", Option.Some(cookie))?
+        assert many_scan.complete
+        assert many_scan.assets.len() == 11u64
+        let (seeded_many, apply_many) = apply_scan(empty_inventory(), many_scan, MOCK_NOW + 120u64)?
+        assert apply_many.marked_unavailable == 0u64
+
+        let gone_scan: ScanReport = ScanReport { complete: true, assets: Vec.new<AssetMetadata>(), script_paths: Vec.new<str>() }
+        let (after_limited, apply_limited) = apply_scan(seeded_many, gone_scan, MOCK_NOW + 180u64)?
+        assert apply_limited.held_back == 11u64
+        assert apply_limited.marked_unavailable == 0u64
+        for row in after_limited.assets {
+            assert row.available
+        }
+    }
+}

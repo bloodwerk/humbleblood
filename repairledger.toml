@@ -1,0 +1,10 @@
+[ledger]
+code = "rl"
+name = "repairledger"
+
+[project]
+name = "humbleblood"
+
+[storage]
+repairledger_dir = ".repairledger"
+

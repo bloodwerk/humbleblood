@@ -1,0 +1,548 @@
+namespace humbleblood
+
+const MAX_PROTOCOL_HTML_BYTES: u64 = 8388608u64
+const MAX_RSC_PAYLOAD_BYTES: u64 = 4194304u64
+const MAX_RSC_CHUNKS: u64 = 4096u64
+const MAX_RSC_ROWS: u64 = 8192u64
+const MAX_PROTOCOL_RECORDS: u64 = 4096u64
+const MAX_RSC_ROW_BYTES: u64 = 1048576u64
+const MAX_RSC_JSON_DEPTH: u64 = 64u64
+const RSC_MARKER: str = "self.__next_f.push"
+
+@derive(std.Eq, Copy)
+priv enum ProtocolError {
+    HtmlTooLarge,
+    NoRscFrames,
+    MalformedChunk,
+    TooManyChunks,
+    PayloadTooLarge,
+    TooManyRows,
+    TooManyRecords,
+    RowTooLarge,
+    MalformedFrame,
+    DepthLimit,
+    DuplicateField,
+    MissingField,
+    WrongFieldType,
+    InvalidPurchaseHref,
+    ConflictingPurchase,
+    MissingPurchaseDetail,
+    ConflictingPurchaseDetail,
+    InvalidFilename,
+    InvalidChecksum,
+    InvalidDeadline,
+    ConflictingAsset,
+}
+
+@derive(std.Eq, std.Json)
+pub struct Purchase {
+    pub id: str,
+    pub title: str,
+    pub href: str,
+}
+
+@derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "lowercase")
+priv enum Platform {
+    Ebook,
+    Other,
+}
+
+@derive(std.Eq, std.Json)
+pub struct EbookAsset {
+    pub asset_id: str,
+    pub purchase_id: str,
+    pub product_entitlement_id: str,
+    pub entitlement_id: str,
+    pub title: str,
+    pub file_label: str,
+    pub platform: Platform,
+    pub download_key: str,
+    pub filename: str,
+    pub format: str,
+    pub size_bytes: Option<u64>,
+    pub publisher_md5: Option<str>,
+    pub publisher_sha1: Option<str>,
+    pub available_until: Option<str>,
+}
+
+@derive(std.Eq, std.Json)
+pub struct PurchaseDetail {
+    pub purchase_id: str,
+    pub product_entitlement_id: str,
+    pub title: str,
+    pub assets: Vec<EbookAsset>,
+}
+
+priv fn is_ascii_hex(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f') || (byte >= 'A' && byte <= 'F')
+}
+
+priv fn is_ascii_digit(byte: u8) -> bool { byte >= '0' && byte <= '9' }
+
+priv fn skip_json_ws(text: str, position: u64) -> u64 {
+    let at: u64 = position
+    loop {
+        if at >= text.len() { break at }
+        let byte: u8 = text.byte(at)
+        if byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n' { at += 1u64 } else { break at }
+    }
+}
+
+priv fn push_array_end(text: str, open: u64) -> Option<u64> {
+    let depth: u64 = 0u64
+    let quoted: bool = false
+    let escaped: bool = false
+    for at in open..text.len() {
+        let byte: u8 = text.byte(at)
+        if quoted {
+            if escaped {
+                escaped = false
+            } else if byte == '\\' {
+                escaped = true
+            } else if byte == '"' {
+                quoted = false
+            }
+        } else if byte == '"' {
+            quoted = true
+        } else if byte == '[' {
+            depth += 1u64
+        } else if byte == ']' {
+            if depth == 0u64 { return .None }
+            depth -= 1u64
+            if depth == 0u64 { return Option.Some(at) }
+        }
+    }
+    Option.None
+}
+
+priv fn frame_string(array_text: str) -> Option<str> fails { ProtocolError } {
+    let bytes: Vec<u8> = std.bytes.of_str(array_text)
+    let frame: std.json.Value = try { std.json.decode_value_bytes(bytes.view_of(), 4u64)? } catch { std.json.Bad { .. } => fail ProtocolError.MalformedChunk }
+    if !frame.is_array() || frame.len() == 0u64 { fail ProtocolError.MalformedChunk }
+    let .Some(kind_value) = frame.at_view(0u64) else { fail ProtocolError.MalformedChunk }
+    let .Some(kind) = kind_value.as_u64() else { fail ProtocolError.MalformedChunk }
+    if kind != 1u64 { return .None }
+    if frame.len() != 2u64 { fail ProtocolError.MalformedChunk }
+    let .Some(payload_value) = frame.at_view(1u64) else { fail ProtocolError.MalformedChunk }
+    let .Some(payload) = payload_value.as_str() else { fail ProtocolError.MalformedChunk }
+    Option.Some(payload)
+}
+
+priv fn extract_rsc_payload(html: str) -> str fails { ProtocolError } {
+    if html.len() > MAX_PROTOCOL_HTML_BYTES { fail ProtocolError.HtmlTooLarge }
+    let payload: str = ""
+    let cursor: u64 = 0u64
+    let call_count: u64 = 0u64
+    let chunk_count: u64 = 0u64
+    loop {
+        let marker_at: u64 = try { html.find_from(RSC_MARKER, cursor)? } catch { std.NotFound => break payload }
+        call_count += 1u64
+        if call_count > MAX_RSC_CHUNKS { fail ProtocolError.TooManyChunks }
+        let mut_pos: u64 = skip_json_ws(html, marker_at + RSC_MARKER.len())
+        if mut_pos >= html.len() || html.byte(mut_pos) != '(' { fail ProtocolError.MalformedChunk }
+        let array_open: u64 = skip_json_ws(html, mut_pos + 1u64)
+        if array_open >= html.len() || html.byte(array_open) != '[' { fail ProtocolError.MalformedChunk }
+        let .Some(array_end) = push_array_end(html, array_open) else { fail ProtocolError.MalformedChunk }
+        let after_array: u64 = skip_json_ws(html, array_end + 1u64)
+        if after_array >= html.len() || html.byte(after_array) != ')' { fail ProtocolError.MalformedChunk }
+        let after_call: u64 = after_array + 1u64
+        let .Some(chunk) = frame_string(html[array_open..array_end + 1u64])? else {
+            cursor = after_call
+            continue
+        }
+        chunk_count += 1u64
+        if chunk_count > MAX_RSC_CHUNKS { fail ProtocolError.TooManyChunks }
+        if payload.len() + chunk.len() > MAX_RSC_PAYLOAD_BYTES { fail ProtocolError.PayloadTooLarge }
+        payload.push(chunk)
+        cursor = after_call
+    }
+    if chunk_count == 0u64 { fail ProtocolError.NoRscFrames }
+    payload
+}
+
+priv fn is_hex_id(prefix: str) -> bool {
+    if prefix.is_empty() { return false }
+    for i in 0u64..prefix.len() {
+        if !is_ascii_hex(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn parse_rsc_rows(html: str) -> Vec<str> fails { ProtocolError } {
+    let payload: str = extract_rsc_payload(html)?
+    let rows: Vec<str> = Vec.new<str>()
+    for line in payload.split("\n") {
+        let end: u64 = if line.ends_with("\r") { line.len() - 1u64 } else { line.len() }
+        if end == 0u64 { continue }
+        let colon: u64 = end
+        for i in 0u64..end {
+            if line.byte(i) == ':' { colon = i; break }
+        }
+        if colon == end || !is_hex_id(line[0u64..colon]) { continue }
+        let content_start: u64 = skip_json_ws(line, colon + 1u64)
+        if content_start >= end { continue }
+        let first: u8 = line.byte(content_start)
+        if first != '{' && first != '[' { continue }
+        let content: str = line[content_start..end].clone()
+        if content.len() > MAX_RSC_ROW_BYTES { fail ProtocolError.RowTooLarge }
+        if rows.len() >= MAX_RSC_ROWS { fail ProtocolError.TooManyRows }
+        rows.push(content)
+    }
+    rows
+}
+
+priv fn field_count(node: view std.json.Value, name: str) -> u64 {
+    match node {
+        .Object { keys, .. } => {
+            let count: u64 = 0u64
+            for key in keys.view_of() {
+                if key == name { count += 1u64 }
+            }
+            count
+        },
+        _ => 0u64,
+    }
+}
+
+priv fn optional_string(node: view std.json.Value, name: str) -> Option<str> fails { ProtocolError } {
+    let count: u64 = field_count(node, name)
+    if count > 1u64 { fail ProtocolError.DuplicateField }
+    let .Some(value) = node.get_view(name) else { return .None }
+    if value.is_null() { return .None }
+    let .Some(text) = value.as_str() else { fail ProtocolError.WrongFieldType }
+    Option.Some(text)
+}
+
+priv fn required_string(node: view std.json.Value, name: str) -> str fails { ProtocolError } {
+    let .Some(value) = optional_string(node, name)? else { fail ProtocolError.MissingField }
+    if value.is_empty() { fail ProtocolError.MissingField }
+    value
+}
+
+priv fn optional_u64(node: view std.json.Value, name: str) -> Option<u64> fails { ProtocolError } {
+    let count: u64 = field_count(node, name)
+    if count > 1u64 { fail ProtocolError.DuplicateField }
+    let .Some(value) = node.get_view(name) else { return .None }
+    if value.is_null() { return .None }
+    let .Some(number) = value.as_u64() else { fail ProtocolError.WrongFieldType }
+    Option.Some(number)
+}
+
+priv fn required_view(node: view std.json.Value, name: str) -> view std.json.Value fails { ProtocolError } {
+    if field_count(node, name) > 1u64 { fail ProtocolError.DuplicateField }
+    let .Some(value) = node.get_view(name) else { fail ProtocolError.MissingField }
+    value
+}
+
+priv fn valid_component(value: str) -> bool {
+    if value.is_empty() || value == "." || value == ".." { return false }
+    for i in 0u64..value.len() {
+        let byte: u8 = value.byte(i)
+        if byte == '/' || byte == '\\' || byte == ':' || byte == '?' || byte == '#' || byte == '%' || byte < 32u8 || byte == 127u8 { return false }
+    }
+    true
+}
+
+priv fn purchase_id_from_href(href: str) -> str fails { ProtocolError } {
+    let prefix: str = "/home/library/"
+    if !href.starts_with(prefix) { fail ProtocolError.InvalidPurchaseHref }
+    let id: str = href[prefix.len()..].clone()
+    if !valid_component(id) { fail ProtocolError.InvalidPurchaseHref }
+    id
+}
+
+priv fn add_purchase(mut purchases: Vec<Purchase>, purchase: Purchase) fails { ProtocolError } {
+    for existing in purchases {
+        if existing.id == purchase.id {
+            if existing.title != purchase.title || existing.href != purchase.href { fail ProtocolError.ConflictingPurchase }
+            return
+        }
+    }
+    if purchases.len() >= MAX_PROTOCOL_RECORDS { fail ProtocolError.TooManyRecords }
+    purchases.push(purchase.clone())
+}
+
+priv fn collect_library_items(node: view std.json.Value, depth: u64, mut purchases: Vec<Purchase>) fails { ProtocolError } {
+    if depth > MAX_RSC_JSON_DEPTH { fail ProtocolError.DepthLimit }
+    if node.is_object() {
+        let item_type: Option<str> = optional_string(node, "itemType")?
+        if item_type is .Some(kind) && kind == "content-entitlement" {
+            let _: str = required_string(node, "id")?
+            let title: str = required_string(node, "title")?
+            let href: str = required_string(node, "href")?
+            let id: str = purchase_id_from_href(href)?
+            add_purchase(mut purchases, Purchase { id, title, href })?
+        }
+        if node is .Object { values, .. } {
+            for child in values.view_of() { collect_library_items(child, depth + 1u64, mut purchases)? }
+        }
+    } else if node is .List { items } {
+        for i in 0u64..items.len() {
+            for child in items.view_of() { collect_library_items(child, depth + 1u64, mut purchases)? }
+        }
+    }
+}
+
+priv fn parse_library_html(html: str) -> Vec<Purchase> fails { ProtocolError } {
+    let rows: Vec<str> = parse_rsc_rows(html)?
+    let purchases: Vec<Purchase> = Vec.new<Purchase>()
+    for row in rows {
+        let bytes: Vec<u8> = std.bytes.of_str(row)
+        let value: std.json.Value = try { std.json.decode_value_bytes(bytes.view_of(), MAX_RSC_JSON_DEPTH)? } catch { std.json.Bad { .. } => fail ProtocolError.MalformedFrame }
+        collect_library_items(value, 0u64, mut purchases)?
+    }
+    purchases
+}
+
+priv fn decimal_pair(value: str, at: u64) -> u64 {
+    (value.byte(at) - '0').to_u64() * 10u64 + (value.byte(at + 1u64) - '0').to_u64()
+}
+
+priv fn leap_year(year: u64) -> bool {
+    year % 4u64 == 0u64 && (year % 100u64 != 0u64 || year % 400u64 == 0u64)
+}
+
+priv fn valid_timestamp(value: str) -> bool {
+    if value.len() < 20u64 { return false }
+    for i in [0u64, 1u64, 2u64, 3u64, 5u64, 6u64, 8u64, 9u64, 11u64, 12u64, 14u64, 15u64, 17u64, 18u64] {
+        if !is_ascii_digit(value.byte(i)) { return false }
+    }
+    if value.byte(4u64) != '-' || value.byte(7u64) != '-' || (value.byte(10u64) != 'T' && value.byte(10u64) != 't') || value.byte(13u64) != ':' || value.byte(16u64) != ':' { return false }
+    let year: u64 = (value.byte(0u64) - '0').to_u64() * 1000u64 + (value.byte(1u64) - '0').to_u64() * 100u64 + (value.byte(2u64) - '0').to_u64() * 10u64 + (value.byte(3u64) - '0').to_u64()
+    let month: u64 = decimal_pair(value, 5u64)
+    let day: u64 = decimal_pair(value, 8u64)
+    let hour: u64 = decimal_pair(value, 11u64)
+    let minute: u64 = decimal_pair(value, 14u64)
+    let second: u64 = decimal_pair(value, 17u64)
+    if month < 1u64 || month > 12u64 || hour > 23u64 || minute > 59u64 || second > 60u64 { return false }
+    let month_days: u64 = if month == 2u64 { if leap_year(year) { 29u64 } else { 28u64 } } else if month == 4u64 || month == 6u64 || month == 9u64 || month == 11u64 { 30u64 } else { 31u64 }
+    if day < 1u64 || day > month_days { return false }
+    if value.len() == 20u64 { return value.byte(19u64) == 'Z' || value.byte(19u64) == 'z' }
+    let zone_at: u64 = value.len() - 1u64
+    if value.byte(zone_at) == 'Z' || value.byte(zone_at) == 'z' {
+        if zone_at == 19u64 { return true }
+        if value.byte(19u64) != '.' || zone_at <= 20u64 { return false }
+        for i in 20u64..zone_at { if !is_ascii_digit(value.byte(i)) { return false } }
+        return true
+    }
+    if value.len() < 25u64 { return false }
+    let offset_at: u64 = value.len() - 6u64
+    if value.byte(offset_at) != '+' && value.byte(offset_at) != '-' { return false }
+    if value.byte(offset_at + 3u64) != ':' { return false }
+    for i in [offset_at + 1u64, offset_at + 2u64, offset_at + 4u64, offset_at + 5u64] {
+        if !is_ascii_digit(value.byte(i)) { return false }
+    }
+    if decimal_pair(value, offset_at + 1u64) > 23u64 || decimal_pair(value, offset_at + 4u64) > 59u64 { return false }
+    if offset_at == 19u64 { return true }
+    if value.byte(19u64) != '.' || offset_at <= 20u64 { return false }
+    for i in 20u64..offset_at { if !is_ascii_digit(value.byte(i)) { return false } }
+    true
+}
+
+priv fn optional_deadline(node: view std.json.Value) -> Option<str> fails { ProtocolError } {
+    let .Some(value) = optional_string(node, "unavailableAfter")? else { return .None }
+    if !valid_timestamp(value) { fail ProtocolError.InvalidDeadline }
+    Option.Some(value)
+}
+
+priv fn supported_format(filename: str) -> Option<str> {
+    let lower: str = std.text.ascii_lower_str(filename)
+    if lower.ends_with(".epub") { Option.Some("epub") }
+    else if lower.ends_with(".pdf") { Option.Some("pdf") }
+    else if lower.ends_with(".cbz") { Option.Some("cbz") }
+    else { Option.None }
+}
+
+priv fn normalize_md5(raw: Option<str>) -> Option<str> fails { ProtocolError } {
+    let .Some(value) = raw else { return .None }
+    if value.is_empty() { return .None }
+    let lower: str = std.text.ascii_lower_str(value)
+    if lower.len() == 32u64 {
+        for i in 0u64..lower.len() { if !is_ascii_hex(lower.byte(i)) { fail ProtocolError.InvalidChecksum } }
+        return Option.Some(lower)
+    }
+    let decoded: Vec<u8> = try { std.enc.base64_decode_vec(value, std.enc.Base64.Standard)? } catch { std.Malformed { .. } => fail ProtocolError.InvalidChecksum }
+    if decoded.len() != 16u64 { fail ProtocolError.InvalidChecksum }
+    Option.Some(std.enc.hex_str(decoded.view_of()))
+}
+
+priv fn normalize_sha1(raw: Option<str>) -> Option<str> fails { ProtocolError } {
+    let .Some(value) = raw else { return .None }
+    if value.is_empty() { return .None }
+    let lower: str = std.text.ascii_lower_str(value)
+    if lower.len() != 40u64 { fail ProtocolError.InvalidChecksum }
+    for i in 0u64..lower.len() { if !is_ascii_hex(lower.byte(i)) { fail ProtocolError.InvalidChecksum } }
+    Option.Some(lower)
+}
+
+priv struct AssetIdParts {
+    purchase_id: str,
+    product_entitlement_id: str,
+    entitlement_id: str,
+    platform: Platform,
+    download_key: str,
+    filename: str,
+}
+
+priv struct BookContext {
+    purchase_id: str,
+    product_entitlement_id: str,
+    book_id: str,
+    book_title: str,
+    deadline: Option<str>,
+}
+
+priv fn platform_name(platform: Platform) -> str {
+    match platform {
+        .Ebook => "ebook",
+        .Other => "other",
+    }
+}
+
+priv fn platform_from_name(name: str) -> Option<Platform> {
+    let normalized: str = std.text.ascii_lower_str(name)
+    if normalized == "ebook" { Option.Some(.Ebook) }
+    else if normalized == "other" { Option.Some(.Other) }
+    else { Option.None }
+}
+
+priv fn composite_asset_id(parts: AssetIdParts) -> str {
+    let id: str = "asset:"
+    for part in [parts.purchase_id.clone(), parts.product_entitlement_id.clone(), parts.entitlement_id.clone(), platform_name(parts.platform).clone(), parts.download_key.clone(), parts.filename.clone()] {
+        id.push_u64(part.len())
+        id.push(":")
+        id.push(part)
+    }
+    id
+}
+
+priv fn add_asset(mut assets: Vec<EbookAsset>, asset: EbookAsset) fails { ProtocolError } {
+    for existing in assets {
+        if existing.asset_id == asset.asset_id {
+            if existing != asset { fail ProtocolError.ConflictingAsset }
+            return
+        }
+    }
+    if assets.len() >= MAX_PROTOCOL_RECORDS { fail ProtocolError.TooManyRecords }
+    assets.push(asset.clone())
+}
+
+priv fn parse_download_group(group: view std.json.Value, context: view BookContext, mut assets: Vec<EbookAsset>) fails { ProtocolError } {
+    let platform_name: str = required_string(group, "platform")?
+    let .Some(platform) = platform_from_name(platform_name) else { return }
+    let download_key: str = required_string(group, "key")?
+    let files: view std.json.Value = required_view(group, "downloadStruct")?
+    if !files.is_array() { fail ProtocolError.WrongFieldType }
+    for file_index in 0u64..files.len() {
+        let .Some(file) = files.at_view(file_index) else { fail ProtocolError.WrongFieldType }
+        let label: str = required_string(file, "name")?
+        let url: view std.json.Value = required_view(file, "url")?
+        let filename: str = required_string(url, "web")?
+        if !valid_component(filename) { fail ProtocolError.InvalidFilename }
+        let .Some(format) = supported_format(filename) else { continue }
+        let size_bytes: Option<u64> = optional_u64(file, "fileSize")?
+        let publisher_md5: Option<str> = normalize_md5(optional_string(file, "md5")?)?
+        let publisher_sha1: Option<str> = normalize_sha1(optional_string(file, "sha1")?)?
+        let asset_id: str = composite_asset_id(AssetIdParts {
+            purchase_id: context.purchase_id.clone(),
+            product_entitlement_id: context.product_entitlement_id.clone(),
+            entitlement_id: context.book_id.clone(),
+            platform,
+            download_key: download_key.clone(),
+            filename: filename.clone(),
+        })
+        add_asset(mut assets, EbookAsset {
+            asset_id,
+            purchase_id: context.purchase_id.clone(),
+            product_entitlement_id: context.product_entitlement_id.clone(),
+            entitlement_id: context.book_id.clone(),
+            title: context.book_title.clone(),
+            file_label: label,
+            platform,
+            download_key: download_key.clone(),
+            filename,
+            format,
+            size_bytes,
+            publisher_md5,
+            publisher_sha1,
+            available_until: context.deadline.clone(),
+        })?
+    }
+}
+
+priv fn parse_book(node: view std.json.Value, purchase_id: str, product_entitlement_id: str, mut assets: Vec<EbookAsset>) fails { ProtocolError } {
+    let book_type: Option<str> = optional_string(node, "type")?
+    if book_type is .None || book_type is .Some(kind) && kind != "download_drm_free" { return }
+    let book_id: str = required_string(node, "id")?
+    let title: str = required_string(node, "title")?
+    let deadline: Option<str> = optional_deadline(node)?
+    let groups: view std.json.Value = required_view(node, "downloads")?
+    if !groups.is_array() { fail ProtocolError.WrongFieldType }
+    let context: BookContext = BookContext {
+        purchase_id: purchase_id.clone(),
+        product_entitlement_id: product_entitlement_id.clone(),
+        book_id,
+        book_title: title,
+        deadline,
+    }
+    for group_index in 0u64..groups.len() {
+        let .Some(group) = groups.at_view(group_index) else { fail ProtocolError.WrongFieldType }
+        parse_download_group(group, context, mut assets)?
+    }
+}
+
+
+priv fn parse_detail_object(node: view std.json.Value, purchase_id: str) -> PurchaseDetail fails { ProtocolError } {
+    let product_entitlement_id: str = required_string(node, "productEntitlementId")?
+    let item: view std.json.Value = required_view(node, "userLibraryItem")?
+    let title: str = required_string(item, "title")?
+    let entitlements: view std.json.Value = required_view(item, "entitlements")?
+    let downloads: view std.json.Value = required_view(entitlements, "downloads")?
+    if !downloads.is_array() { fail ProtocolError.WrongFieldType }
+    let assets: Vec<EbookAsset> = Vec.new<EbookAsset>()
+    for i in 0u64..downloads.len() {
+        let .Some(book) = downloads.at_view(i) else { fail ProtocolError.WrongFieldType }
+        parse_book(book, purchase_id, product_entitlement_id, mut assets)?
+    }
+    PurchaseDetail { purchase_id: purchase_id.clone(), product_entitlement_id, title, assets }
+}
+
+priv fn collect_purchase_detail(node: view std.json.Value, depth: u64, purchase_id: str, mut selected: Option<PurchaseDetail>, mut signature: Option<str>, mut conflict: bool) fails { ProtocolError } {
+    if depth > MAX_RSC_JSON_DEPTH { fail ProtocolError.DepthLimit }
+    if node.is_object() && field_count(node, "productEntitlementId") > 0u64 && field_count(node, "userLibraryItem") > 0u64 {
+        let detail: PurchaseDetail = parse_detail_object(node, purchase_id)?
+        let current_signature: str = std.json.encode(detail)
+        if signature is .Some(existing) {
+            if existing != current_signature { conflict = true }
+        } else {
+            signature = Option.Some(current_signature)
+            selected = Option.Some(detail)
+        }
+    }
+    if node.is_object() {
+        if node is .Object { values, .. } {
+            for child in values.view_of() { collect_purchase_detail(child, depth + 1u64, purchase_id, mut selected, mut signature, mut conflict)? }
+        }
+    } else if node is .List { items } {
+        for i in 0u64..items.len() {
+            for child in items.view_of() { collect_purchase_detail(child, depth + 1u64, purchase_id, mut selected, mut signature, mut conflict)? }
+        }
+    }
+}
+
+priv fn parse_purchase_page(html: str, purchase_id: str) -> PurchaseDetail fails { ProtocolError } {
+    if !valid_component(purchase_id) { fail ProtocolError.InvalidPurchaseHref }
+    let rows: Vec<str> = parse_rsc_rows(html)?
+    let selected: Option<PurchaseDetail> = .None
+    let signature: Option<str> = .None
+    let conflict: bool = false
+    for row in rows {
+        let bytes: Vec<u8> = std.bytes.of_str(row)
+        let value: std.json.Value = try { std.json.decode_value_bytes(bytes.view_of(), MAX_RSC_JSON_DEPTH)? } catch { std.json.Bad { .. } => fail ProtocolError.MalformedFrame }
+        collect_purchase_detail(value, 0u64, purchase_id, mut selected, mut signature, mut conflict)?
+    }
+    if conflict { fail ProtocolError.ConflictingPurchaseDetail }
+    let .Some(detail) = selected else { fail ProtocolError.MissingPurchaseDetail }
+    detail
+}

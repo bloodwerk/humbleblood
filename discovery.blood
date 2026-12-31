@@ -1,0 +1,382 @@
+namespace humbleblood
+
+const MAX_SCAN_PURCHASES: u64 = 512u64
+const MAX_SCAN_ASSETS: u64 = 8192u64
+const MAX_SCAN_SCRIPT_PATHS: u64 = 64u64
+const SCAN_REMOVAL_LIMIT: u64 = 10u64
+
+@derive(std.Eq, Copy)
+priv enum DiscoveryError {
+    Denied,
+    NoRoute,
+    LibraryUnavailable,
+    RequestFailed { status: u16 },
+    RequestBudget,
+    InvalidScriptPath,
+}
+
+priv struct MockRoute {
+    method: HttpMethod,
+    url: str,
+    response: HttpResponse,
+    used: bool = false,
+}
+
+priv struct MockRecord {
+    method: HttpMethod,
+    url: str,
+    use_session: bool,
+    next_action: Option<str>,
+}
+
+priv struct MockProvider {
+    policy: TransportPolicy,
+    routes: Vec<MockRoute>,
+    records: Vec<MockRecord>,
+}
+
+priv struct ScanReport {
+    complete: bool,
+    assets: Vec<AssetMetadata>,
+    script_paths: Vec<str>,
+}
+
+@derive(std.Eq, Copy)
+priv struct ScanApplyResult {
+    upserted: u64,
+    marked_unavailable: u64,
+    held_back: u64,
+    changed: bool,
+}
+
+priv struct SigningState {
+    action_id: Option<str>,
+    refreshed: bool,
+    cache: SigningCache,
+    script_paths: Vec<str>,
+}
+
+priv struct BackupReport {
+    scan_complete: bool,
+    upserted: u64,
+    marked_unavailable: u64,
+    held_back: u64,
+    plan: Vec<PlanAction>,
+    signed: u64,
+    downloaded: u64,
+    integrity_failures: u64,
+}
+
+priv fn mock_provider(move policy: TransportPolicy, move routes: Vec<MockRoute>) -> MockProvider {
+    MockProvider { policy, routes, records: Vec.new<MockRecord>() }
+}
+
+priv fn mock_next_action(headers: Vec<HttpHeader>) -> Option<str> {
+    for header in headers {
+        if std.text.ascii_lower_str(header.name) == "next-action" { return Option.Some(header.value.clone()) }
+    }
+    .None
+}
+
+priv fn mock_send(mut provider: MockProvider, request: view HttpRequest, session: Option<view SessionCookie>) -> HttpResponse fails { DiscoveryError, TransportError } {
+    validate_request(request, provider.policy, session)?
+    provider.records.push(MockRecord { method: request.method, url: request.url.clone(), use_session: request.use_session, next_action: mock_next_action(request.headers) })
+    for i in 0u64..provider.routes.len() {
+        if !provider.routes[i].used && provider.routes[i].method == request.method && provider.routes[i].url == request.url {
+            provider.routes[i].used = true
+            let response: HttpResponse = copy_response(provider.routes[i].response)
+            return response
+        }
+    }
+    fail DiscoveryError.NoRoute
+}
+
+priv fn scan_site_url(site_host: str, path: str) -> str {
+    let url: str = ""
+    url.push("https://")
+    url.push(site_host)
+    url.push(path)
+    url
+}
+
+priv fn scan_script_path_safe(path: str) -> bool {
+    if !path.starts_with("/_next/static/chunks/") || !path.ends_with(".js") { return false }
+    if path.contains("..") { return false }
+    for i in 0u64..path.len() {
+        let byte: u8 = path.byte(i)
+        let safe: bool = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '.' || byte == '_' || byte == '~' || byte == '-' || byte == '/'
+        if !safe { return false }
+    }
+    true
+}
+
+priv fn scan_script_paths(html: str) -> Vec<str> {
+    let paths: Vec<str> = Vec.new<str>()
+    let marker: str = "/_next/static/chunks/"
+    let at: u64 = 0u64
+    loop {
+        if at >= html.len() { break () }
+        let hit: u64 = try { std.text.find_from(html, marker, at)? } catch { std.NotFound { .. } => break () }
+        let stop: u64 = hit + marker.len()
+        loop {
+            if stop >= html.len() { break }
+            let byte: u8 = html.byte(stop)
+            let safe: bool = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '.' || byte == '_' || byte == '~' || byte == '-'
+            if safe { stop += 1u64 } else { break }
+        }
+        let candidate: str = html[hit..stop].clone()
+        if candidate.ends_with(".js") {
+            let known: bool = false
+            for existing in paths { if existing == candidate { known = true } }
+            if !known && paths.len() < MAX_SCAN_SCRIPT_PATHS { paths.push(candidate) }
+        }
+        at = stop
+    }
+    paths
+}
+
+priv fn scan_denied(response: view HttpResponse) -> bool {
+    if response.status == 401u16 || response.status == 403u16 { return true }
+    let disposition: HttpDisposition = response_disposition(response)
+    disposition == .AuthenticationRequired || disposition == .AccessDenied || disposition == .LoginRedirect
+}
+
+priv fn scan_logged_out(body: str) -> bool {
+    body.contains("\"logged_in\":false") || body.contains("\\\"logged_in\\\":false")
+}
+
+priv fn scan_library(mut provider: MockProvider, site_host: str, session: Option<view SessionCookie>) -> ScanReport fails { DiscoveryError, TransportError } {
+    let request: HttpRequest = HttpRequest { method: .Get, url: scan_site_url(site_host, "/home/library"), headers: Vec.new<HttpHeader>(), body: .None, use_session: true }
+    let response: HttpResponse = mock_send(mut provider, request, session)?
+    if scan_denied(response) || scan_logged_out(response.body) { fail DiscoveryError.Denied }
+    if response.status < 200u16 || response.status > 299u16 { fail DiscoveryError.LibraryUnavailable }
+    let parsed: Result<Vec<Purchase>, ProtocolError> = try { parse_library_html(response.body)? }
+    let .Ok(purchases) = parsed else { fail DiscoveryError.LibraryUnavailable }
+    if purchases.len() > MAX_SCAN_PURCHASES { fail DiscoveryError.RequestBudget }
+
+    let assets: Vec<AssetMetadata> = Vec.new<AssetMetadata>()
+    let script_paths: Vec<str> = Vec.new<str>()
+    let complete: bool = true
+    for purchase in purchases {
+        let page_request: HttpRequest = HttpRequest { method: .Get, url: scan_site_url(site_host, purchase.href), headers: Vec.new<HttpHeader>(), body: .None, use_session: true }
+        let page: HttpResponse = mock_send(mut provider, page_request, session)?
+        if scan_denied(page) || scan_logged_out(page.body) { fail DiscoveryError.Denied }
+        if page.status < 200u16 || page.status > 299u16 {
+            complete = false
+        } else {
+            let detail_result: Result<PurchaseDetail, ProtocolError> = try { parse_purchase_page(page.body, purchase.id)? }
+            if detail_result is .Ok(detail) {
+                if script_paths.is_empty() {
+                    for path in scan_script_paths(page.body) {
+                        script_paths.push(path.clone())
+                    }
+                }
+                for asset in detail.assets {
+                    if assets.len() >= MAX_SCAN_ASSETS { fail DiscoveryError.RequestBudget }
+                    assets.push(AssetMetadata {
+                        asset_id: asset.asset_id.clone(),
+                        title: asset.title.clone(),
+                        purchase_id: asset.purchase_id.clone(),
+                        purchase_title: detail.title.clone(),
+                        entitlement_id: asset.entitlement_id.clone(),
+                        download_key: asset.download_key.clone(),
+                        filename: asset.filename.clone(),
+                        format: asset.format.clone(),
+                        platform: platform_name(asset.platform).clone(),
+                        size_bytes: asset.size_bytes,
+                        publisher_md5: asset.publisher_md5.clone(),
+                        publisher_sha1: asset.publisher_sha1.clone(),
+                        available_until: asset.available_until.clone(),
+                    })
+                }
+            } else {
+                complete = false
+            }
+        }
+    }
+    ScanReport { complete, assets, script_paths }
+}
+
+priv fn apply_scan(move state: Inventory, scan: ScanReport, now: u64) -> (Inventory, ScanApplyResult) fails { std.Malformed, StateError } {
+    let mark: Vec<str> = Vec.new<str>()
+    let held_back: u64 = 0u64
+    if scan.complete {
+        let disappeared: Vec<str> = Vec.new<str>()
+        for row in state.assets {
+            let present: bool = false
+            for meta in scan.assets {
+                if meta.asset_id == row.asset_id { present = true }
+            }
+            if !present && row.available {
+                let known: bool = false
+                for id in disappeared { if id == row.asset_id { known = true } }
+                if !known { disappeared.push(row.asset_id.clone()) }
+            }
+        }
+        let whole_purchase: bool = false
+        for artifact in state.local_artifacts {
+            if artifact.asset_id is .Some(owner) {
+                let purchase: str = ""
+                let owner_found: bool = false
+                for row in state.assets {
+                    if row.asset_id == owner {
+                        purchase = row.purchase_id.clone()
+                        owner_found = true
+                    }
+                }
+                if owner_found && !purchase.is_empty() {
+                    let all_gone: bool = true
+                    for other in state.local_artifacts {
+                        if other.asset_id is .Some(other_owner) {
+                            let same_purchase: bool = false
+                            for row in state.assets {
+                                if row.asset_id == other_owner && row.purchase_id == purchase { same_purchase = true }
+                            }
+                            if same_purchase {
+                                let other_gone: bool = false
+                                for id in disappeared { if id == other_owner { other_gone = true } }
+                                if !other_gone { all_gone = false }
+                            }
+                        }
+                    }
+                    if all_gone { whole_purchase = true }
+                }
+            }
+        }
+        if disappeared.len() > SCAN_REMOVAL_LIMIT || whole_purchase {
+            held_back = disappeared.len()
+        } else {
+            for id in disappeared { mark.push(id.clone()) }
+        }
+    }
+    let upserted: u64 = scan.assets.len()
+    let before: u64 = state.generation
+    let applied: Inventory = inventory_apply_scan(move state, scan.assets.view_of(), mark.view_of(), scan.complete, now)?
+    (applied, ScanApplyResult { upserted, marked_unavailable: mark.len(), held_back, changed: applied.generation != before })
+}
+
+priv fn find_asset_metadata(state: Inventory, asset_id: str) -> Option<AssetMetadata> {
+    let found: Option<AssetMetadata> = .None
+    let latest: u64 = 0u64
+    for row in state.assets {
+        if row.asset_id == asset_id && row.revision >= latest {
+            latest = row.revision
+            found = Option.Some(AssetMetadata {
+                asset_id: row.asset_id.clone(),
+                title: row.title.clone(),
+                purchase_id: row.purchase_id.clone(),
+                purchase_title: row.purchase_title.clone(),
+                entitlement_id: row.entitlement_id.clone(),
+                download_key: row.download_key.clone(),
+                filename: row.filename.clone(),
+                format: row.format.clone(),
+                platform: row.platform.clone(),
+                size_bytes: row.size_bytes,
+                publisher_md5: row.publisher_md5.clone(),
+                publisher_sha1: row.publisher_sha1.clone(),
+                available_until: row.available_until.clone(),
+            })
+        }
+    }
+    found
+}
+
+priv fn flow_fetch_scripts(mut provider: MockProvider, site_host: str, script_paths: Vec<str>) -> Vec<str> fails { DiscoveryError, TransportError } {
+    let bodies: Vec<str> = Vec.new<str>()
+    for path in script_paths {
+        if !scan_script_path_safe(path) { fail DiscoveryError.InvalidScriptPath }
+        let request: HttpRequest = HttpRequest { method: .Get, url: scan_site_url(site_host, path), headers: Vec.new<HttpHeader>(), body: .None, use_session: false }
+        let response: HttpResponse = mock_send(mut provider, request, .None)?
+        if response.status < 200u16 || response.status > 299u16 { fail DiscoveryError.RequestFailed { status: response.status } }
+        bodies.push(response.body.clone())
+    }
+    bodies
+}
+
+priv fn flow_sign_url(mut provider: MockProvider, site_host: str, session: Option<view SessionCookie>, mut signing: SigningState, meta: AssetMetadata, now: u64) -> str fails { DiscoveryError, SigningError, TransportError } {
+    let target: SignTarget = SignTarget { platform: meta.platform.clone(), download_key: meta.download_key.clone(), filename: meta.filename.clone() }
+    let cached: Option<str> = signing_cache_url(signing.cache, meta.entitlement_id, target, now)?
+    if cached is .Some(url) {
+        return url
+    }
+    loop (attempt: u64 = 0u64) {
+        if signing.action_id is .None {
+            let bodies: Vec<str> = flow_fetch_scripts(mut provider, site_host, signing.script_paths)?
+            signing.action_id = discover_signing_action(bodies)?
+        }
+        let action_id: str = if signing.action_id is .Some(id) { id.clone() } else { fail SigningError.MissingAction }
+        let request: HttpRequest = signing_request(SigningCall { site_host: site_host.clone(), purchase_id: meta.purchase_id.clone(), entitlement_id: meta.entitlement_id.clone(), action_id })?
+        let response: HttpResponse = mock_send(mut provider, request, session)?
+        if scan_denied(response) { fail DiscoveryError.Denied }
+        let stale_action: bool = response.status == 404u16
+        if !stale_action && (response.status < 200u16 || response.status > 299u16) { fail DiscoveryError.RequestFailed { status: response.status } }
+        let parsed: Result<SignedUrlReply, SigningError> = try { parse_signed_url_reply(response.body)? }
+        let .Ok(reply) = parsed else {
+            if attempt == 0u64 && !signing.refreshed {
+                signing.refreshed = true
+                signing.action_id = .None
+                continue(1u64)
+            }
+            fail SigningError.MalformedReply
+        }
+        if reply.expires_at is .Some(value) {
+            let .Some(expiry) = rfc3339_epoch_seconds(value) else { fail SigningError.InvalidExpiry }
+            if expiry <= now { fail SigningError.ExpiredReply }
+        }
+        let url: str = select_signed_url(reply, target)?
+        signing_cache_put(mut signing.cache, meta.entitlement_id, reply)
+        break url
+    }
+}
+
+priv fn flow_download(mut provider: MockProvider, archive: str, url: str, meta: AssetMetadata, relative_path: str) -> TransferOutcome needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.json.Bad, StateError, DiscoveryError, TransportError, TransferError } {
+    let request: HttpRequest = HttpRequest { method: .Get, url: url.clone(), headers: Vec.new<HttpHeader>(), body: .None, use_session: false }
+    let response: HttpResponse = mock_send(mut provider, request, .None)?
+    if scan_denied(response) { fail DiscoveryError.Denied }
+    if response.status < 200u16 || response.status > 299u16 { fail DiscoveryError.RequestFailed { status: response.status } }
+    let spec: TransferSpec = TransferSpec { asset_id: meta.asset_id.clone(), relative_path: relative_path.clone(), format: meta.format.clone(), expected_size: meta.size_bytes, publisher_md5: meta.publisher_md5.clone() }
+    let paths: TransferPaths = transfer_paths(archive, spec)?
+    transfer_create_private_file(paths.part)?
+    let bytes: Vec<u8> = std.bytes.of_str(response.body)
+    std.sys.Fs.write(paths.part, bytes)?
+    let checkpoint: TransferCheckpoint = new_transfer_checkpoint(spec, normalized_publisher_md5(meta.publisher_md5)?)
+    checkpoint.state = .Transferring
+    checkpoint.total_size = Option.Some(response.body.len())
+    let outcome: TransferOutcome = transfer_commit(archive, spec, paths, mut checkpoint, paths.part, true)?
+    outcome
+}
+
+priv fn mocked_backup_run(mut provider: MockProvider, archive: str, site_host: str, session: Option<view SessionCookie>, move state: Inventory, formats: Vec<str>, now: u64) -> (Inventory, BackupReport) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, std.json.Bad, StateError, DiscoveryError, SigningError, TransportError, TransferError } {
+    let scan: ScanReport = scan_library(mut provider, site_host, session)?
+    let (applied, apply) = apply_scan(move state, scan, now)?
+    if apply.changed { save_inventory(archive, applied)? }
+    let assets: Vec<PlanAsset> = plan_assets_from_state(applied)
+    let locals: Vec<PlanLocal> = plan_locals_from_state(archive, applied)?
+    let observations: Vec<PathObservation> = observe_asset_paths(archive, applied)?
+    let filter: PlanFilter = PlanFilter { formats: formats.clone(), platforms: Vec.new<str>() }
+    let actions: Vec<PlanAction> = plan_backup(assets, locals, observations, filter)
+    let signing: SigningState = SigningState { action_id: .None, refreshed: false, cache: new_signing_cache(), script_paths: scan.script_paths.clone() }
+    let downloaded: u64 = 0u64
+    let integrity_failures: u64 = 0u64
+    for action in actions {
+        if action.action == .DownloadMissing || action.action == .ResumePartial {
+            let .Some(meta) = find_asset_metadata(applied, action.asset_id) else { fail StateError.InvalidState }
+            let url: str = flow_sign_url(mut provider, site_host, session, mut signing, meta, now)?
+            let outcome: TransferOutcome = flow_download(mut provider, archive, url, meta, action.relative_path)?
+            match outcome {
+                .Committed { .. } => downloaded += 1u64,
+                .AlreadyCommitted { .. } => (),
+                .IntegrityFailed => integrity_failures += 1u64,
+                _ => fail StateError.InvalidState,
+            }
+        }
+    }
+    signing_cache_clear(mut signing.cache)
+    let signed: u64 = 0u64
+    for record in provider.records {
+        if record.method == .Post { signed += 1u64 }
+    }
+    let final_state: Inventory = load_inventory(archive)?
+    let report: BackupReport = BackupReport { scan_complete: scan.complete, upserted: apply.upserted, marked_unavailable: apply.marked_unavailable, held_back: apply.held_back, plan: actions, signed, downloaded, integrity_failures }
+    (final_state, report)
+}

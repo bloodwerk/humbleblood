@@ -1,0 +1,210 @@
+namespace humbleblood
+
+test "canonical asset identifiers and safe archive paths are stable and portable" {
+    let left: str = canonical_asset_id(AssetIdentity { purchase_id: "a|b", entitlement_id: "c", platform: "ebook", format: "epub" })
+    let right: str = canonical_asset_id(AssetIdentity { purchase_id: "a", entitlement_id: "b|c", platform: "ebook", format: "epub" })
+    assert left != right
+
+    let reserved: str = safe_asset_relative_path(AssetPathRequest { purchase_title: "CON", purchase_id: "purchase-1", asset_title: "../A:Book.", asset_id: left, format: "epub", revision: 1u64 })?
+    let other: str = safe_asset_relative_path(AssetPathRequest { purchase_title: "con", purchase_id: "purchase-2", asset_title: "../A:Book.", asset_id: right, format: "epub", revision: 1u64 })?
+    assert relative_path_is_safe(reserved)
+    assert relative_path_is_safe(other)
+    assert reserved != other
+    assert !relative_path_is_safe("../outside.epub")
+    assert !relative_path_is_safe("/absolute/file.epub")
+    assert !relative_path_is_safe("C:/outside.epub")
+    assert !relative_path_is_safe("books\\outside.epub")
+    assert !relative_path_is_safe("books/NUL.txt")
+    assert !relative_path_is_safe("books/trailing./file.epub")
+    let long_title: str = ""
+    for _i in 0u64..95u64 { long_title.push("a") }
+    long_title.push(".epub")
+    let truncated: str = safe_component(long_title)?
+    assert truncated.len() == 95u64
+    assert !truncated.ends_with(".")
+    assert !truncated.ends_with(" ")
+}
+
+test "legacy inventory migration and revision naming preserve old paths" {
+    let legacy: str = "{\"schema_version\":1,\"assets\":[{\"asset_id\":\"asset-1\",\"relative_path\":\"books/old.epub\"}]}"
+    let (migrated, was_migrated): (Inventory, bool) = decode_inventory(legacy)?
+    assert was_migrated
+    assert migrated.schema_version == CURRENT_STATE_SCHEMA
+    assert migrated.generation == 0u64
+    assert migrated.assets.len() == 1u64
+    assert migrated.assets[0].revision == 1u64
+    assert migrated.assets[0].relative_path == "books/old.epub"
+
+    let id: str = canonical_asset_id(AssetIdentity { purchase_id: "purchase-1", entitlement_id: "entitlement-1", platform: "linux", format: "epub" })
+    let first_path: str = safe_asset_relative_path(AssetPathRequest { purchase_title: "A Book", purchase_id: "purchase-1", asset_title: "First", asset_id: id.clone(), format: "epub", revision: 1u64 })?
+    let first: Inventory = inventory_add_revision(move empty_inventory(), id, first_path, Option.Some("sha256-first"))?
+    let second_path: str = safe_asset_relative_path(AssetPathRequest { purchase_title: "A Book", purchase_id: "purchase-1", asset_title: "Updated", asset_id: id.clone(), format: "epub", revision: 1u64 })?
+    let second: Inventory = inventory_add_revision(move first, id, second_path, Option.Some("sha256-second"))?
+    assert second.generation == 2u64
+    assert second.assets.len() == 2u64
+    assert second.assets[0].relative_path == first_path
+    assert second.assets[1].relative_path == revision_path(first_path, 2u64)?
+}
+
+test "inventory journal recovers a committed event and atomic abort preserves state" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-state")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let archive: str = std.path.join(root, "books")
+        assert ensure_archive_dir(archive)?
+        assert initialize_archive_state(archive)?
+        let state_dir: str = state_dir_path(archive)
+        assert std.sys.Fs.stat(state_dir)?.mode & 511u16 == 448u16
+
+        let initial: Inventory = load_inventory(archive)?
+        assert initial.generation == 0u64
+        assert !initial.last_scan_at.is_some()
+        let id: str = canonical_asset_id(AssetIdentity { purchase_id: "purchase-7", entitlement_id: "entitlement-3", platform: "linux", format: "epub" })
+        let first_path: str = safe_asset_relative_path(AssetPathRequest { purchase_title: "A Book", purchase_id: "purchase-7", asset_title: "First", asset_id: id.clone(), format: "epub", revision: 1u64 })?
+        let first: Inventory = inventory_add_revision(move initial, id, first_path, Option.Some("sha256-one"))?
+
+        let lock_path: str = inventory_path(archive)
+        {
+            let lock: std.sys.Fs.Lock = std.sys.Fs.lock_path(lock_path)?
+            defer lock.release()
+            match std.sys.Fs.try_lock_path(lock_path)? {
+                .None => (),
+                .Some(unexpected) => { unexpected.release(); assert false },
+            }
+            write_journal_snapshot(archive, first)?
+        }
+
+        let recovered: Inventory = load_inventory(archive)?
+        assert recovered.generation == 1u64
+        assert recovered.assets.len() == 1u64
+        assert recovered.assets[0].relative_path == first_path
+        assert std.sys.Fs.exists(journal_snapshot_path(archive, 1u64))?
+
+        let second_path: str = safe_asset_relative_path(AssetPathRequest { purchase_title: "A Book", purchase_id: "purchase-7", asset_title: "Second", asset_id: id.clone(), format: "epub", revision: 1u64 })?
+        let second: Inventory = inventory_add_revision(move recovered, id, second_path, Option.Some("sha256-two"))?
+        save_inventory(archive, second)?
+        let persisted: Inventory = load_inventory(archive)?
+        assert persisted.generation == 2u64
+        assert persisted.assets.len() == 2u64
+        assert persisted.assets[0].relative_path == first_path
+        assert persisted.assets[1].relative_path == revision_path(first_path, 2u64)?
+        assert std.sys.Fs.exists(journal_snapshot_path(archive, 2u64))?
+
+        let inventory_file: str = inventory_path(archive)
+        let before: str = std.sys.Fs.read_text(inventory_file)?
+        let staged: std.sys.AtomicFile = std.sys.AtomicFile.create(inventory_file, 0o600u32)?
+        defer std.sys.AtomicFile.abort(move staged)
+        std.sys.AtomicFile.write_all(staged, b"{\"schema_version\":")?
+        assert std.sys.Fs.read_text(inventory_file)? == before
+    }
+}
+
+test "legacy inventory is migrated durably on first load" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-migrate")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let archive: str = std.path.join(root, "books")
+        assert ensure_archive_dir(archive)?
+        assert ensure_state_directories(archive)?
+        std.sys.Fs.write(inventory_path(archive), std.bytes.of_str("{\"schema_version\":1,\"assets\":[{\"asset_id\":\"old-asset\",\"relative_path\":\"books/old.epub\"}]}"))?
+
+        let migrated: Inventory = load_inventory(archive)?
+        assert migrated.schema_version == CURRENT_STATE_SCHEMA
+        assert migrated.generation == 1u64
+        assert migrated.assets.len() == 1u64
+        assert migrated.assets[0].relative_path == "books/old.epub"
+        assert std.sys.Fs.exists(journal_snapshot_path(archive, 1u64))?
+        assert read_inventory_file(inventory_path(archive))?.0.generation == 1u64
+    }
+}
+
+
+test "schema two inventory migrates without losing generation or asset history" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-migrate-v2")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let archive: str = std.path.join(root, "books")
+        assert ensure_archive_dir(archive)?
+        assert ensure_state_directories(archive)?
+        let v2: str = "{\"schema_version\":2,\"generation\":7,\"last_scan_at\":null,\"assets\":[{\"asset_id\":\"old-asset\",\"revision\":1,\"relative_path\":\"books/old.epub\",\"sha256\":null}]}"
+        std.sys.Fs.write(inventory_path(archive), std.bytes.of_str(v2))?
+
+        let migrated: Inventory = load_inventory(archive)?
+        assert migrated.schema_version == CURRENT_STATE_SCHEMA
+        assert migrated.generation == 8u64
+        assert migrated.assets.len() == 1u64
+        assert migrated.assets[0].relative_path == "books/old.epub"
+        assert migrated.local_artifacts.is_empty()
+        assert std.sys.Fs.exists(journal_snapshot_path(archive, 8u64))?
+    }
+}
+
+test "schema three migration preserves local artifact history and adds integrity defaults" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-migrate-v3")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let archive: str = std.path.join(root, "books")
+        assert ensure_archive_dir(archive)?
+        assert ensure_state_directories(archive)?
+        let legacy_artifact: LegacyLocalArtifactV3 = LegacyLocalArtifactV3 {
+            artifact_id: "old-local",
+            asset_id: Option.Some("old-asset"),
+            relative_path: "books/old.epub",
+            format: "epub",
+            size_bytes: 12u64,
+            sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            verification_status: .LocalOnly,
+        }
+        let v3: str = "{\"schema_version\":3,\"generation\":11,\"last_scan_at\":null,\"assets\":[],\"local_artifacts\":[${std.json.encode(legacy_artifact)}]}"
+        std.sys.Fs.write(inventory_path(archive), std.bytes.of_str(v3))?
+
+        let migrated: Inventory = load_inventory(archive)?
+        assert migrated.schema_version == CURRENT_STATE_SCHEMA
+        assert migrated.generation == 12u64
+        assert migrated.local_artifacts.len() == 1u64
+        assert migrated.local_artifacts[0].artifact_id == "old-local"
+        assert migrated.local_artifacts[0].publisher_md5 is .None
+        assert migrated.local_artifacts[0].integrity_status == .LocalOnly
+    }
+}
+
+test "schema four migration keeps asset rows and fills discovery metadata defaults" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-migrate-v4")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let archive: str = std.path.join(root, "books")
+        assert ensure_archive_dir(archive)?
+        assert ensure_state_directories(archive)?
+        let v4: str = "{\"schema_version\":4,\"generation\":31,\"last_scan_at\":null,\"assets\":[{\"asset_id\":\"cached-asset\",\"revision\":1,\"relative_path\":\"books/cached.epub\",\"sha256\":null}],\"local_artifacts\":[]}"
+        std.sys.Fs.write(inventory_path(archive), std.bytes.of_str(v4))?
+
+        let migrated: Inventory = load_inventory(archive)?
+        assert migrated.schema_version == CURRENT_STATE_SCHEMA
+        assert migrated.generation == 32u64
+        assert migrated.assets.len() == 1u64
+        assert migrated.assets[0].asset_id == "cached-asset"
+        assert migrated.assets[0].title == ""
+        assert migrated.assets[0].format == ""
+        assert migrated.assets[0].available
+        assert migrated.assets[0].publisher_md5 is .None
+    }
+}
+
+test "destination resolution rejects symlinks and case-insensitive collisions" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/archive")?
+        std.sys.Fs.make_dir_all("/outside")?
+        std.sys.Fs.symlink("/outside", "/archive/link")?
+        assert resolved_destination("/archive", "link/secret.epub")? is .None
+        assert resolved_destination("/archive", "new/nested/book.epub")? is .Some("/archive/new/nested/book.epub")
+
+        std.sys.Fs.create_dir("/archive/Books")?
+        assert resolved_destination("/archive", "books/next.epub")? is .None
+        assert resolved_destination("/archive", "Books/next.epub")? is .Some("/archive/Books/next.epub")
+    }
+}

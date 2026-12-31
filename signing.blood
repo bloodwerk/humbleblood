@@ -1,0 +1,381 @@
+namespace humbleblood
+
+const SIGNING_ACTION_NAME: str = "getSignedUrlsForEntitlements"
+const MIN_ACTION_ID_BYTES: u64 = 40u64
+const MAX_ACTION_ID_BYTES: u64 = 120u64
+const MAX_ACTION_MATCHES: u64 = 256u64
+const MAX_SIGNING_SCRIPTS: u64 = 64u64
+const MAX_SIGNING_SCRIPT_BYTES: u64 = 4194304u64
+const MAX_SIGNING_REPLY_BYTES: u64 = 4194304u64
+const MAX_SIGNING_JSON_DEPTH: u64 = 32u64
+const MAX_SIGNED_FILES: u64 = 256u64
+const MAX_SIGNING_CACHE_ENTRIES: u64 = 128u64
+const SIGNING_REFRESH_MARGIN_SECONDS: u64 = 600u64
+
+@derive(std.Eq, Copy)
+priv enum SigningError {
+    ScriptBudget,
+    ScriptTooLarge,
+    InvalidActionId,
+    MissingAction,
+    AmbiguousAction,
+    InvalidPurchase,
+    InvalidEntitlement,
+    ReplyTooLarge,
+    MalformedReply,
+    ConflictingReply,
+    Denied,
+    EmptySignedUrls,
+    InvalidMapping,
+    UnknownFile,
+    AmbiguousFile,
+    InvalidExpiry,
+    ExpiredReply,
+}
+
+@derive(std.Eq)
+priv struct SignedFile {
+    filename: str,
+    url: str,
+}
+
+@derive(std.Eq)
+priv struct SignedGroup {
+    machine: str,
+    download_key: str,
+    files: Vec<SignedFile>,
+}
+
+@derive(std.Eq)
+priv struct SignedUrlReply {
+    groups: Vec<SignedGroup>,
+    expires_at: Option<str>,
+}
+
+@derive(std.Eq)
+priv struct SignTarget {
+    platform: str,
+    download_key: str,
+    filename: str,
+}
+
+priv struct SigningCall {
+    site_host: str,
+    purchase_id: str,
+    entitlement_id: str,
+    action_id: str,
+}
+
+priv struct SigningCacheEntry {
+    entitlement_id: str,
+    reply: SignedUrlReply,
+}
+
+priv struct SigningCache {
+    entries: Vec<SigningCacheEntry>,
+}
+
+priv fn signing_is_hex_byte(byte: u8) -> bool {
+    (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')
+}
+
+priv fn signing_is_action_name_byte(byte: u8) -> bool {
+    (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_' || byte == '$'
+}
+
+priv fn signing_skip_ws(text: str, position: u64) -> u64 {
+    let at: u64 = position
+    loop {
+        if at >= text.len() { break at }
+        let byte: u8 = text.byte(at)
+        if byte == ' ' || byte == '\t' || byte == '\r' || byte == '\n' { at += 1u64 } else { break at }
+    }
+}
+
+priv fn signing_parse_action_ref(script: str, from: u64, name: str) -> Option<str> {
+    let at: u64 = from
+    if at < script.len() && script.byte(at) == ')' { at += 1u64 }
+    if at >= script.len() || script.byte(at) != '(' { return .None }
+    at = signing_skip_ws(script, at + 1u64)
+    if at >= script.len() || script.byte(at) != '"' { return .None }
+    let id_start: u64 = at + 1u64
+    let id_end: u64 = id_start
+    loop {
+        if id_end >= script.len() { break }
+        if signing_is_hex_byte(script.byte(id_end)) { id_end += 1u64 } else { break }
+    }
+    let id_len: u64 = id_end - id_start
+    if id_len < MIN_ACTION_ID_BYTES || id_len > MAX_ACTION_ID_BYTES { return .None }
+    if id_end >= script.len() || script.byte(id_end) != '"' { return .None }
+    let comma_at: u64 = signing_skip_ws(script, id_end + 1u64)
+    if comma_at >= script.len() || script.byte(comma_at) != ',' { return .None }
+    let name_quote: u64 = loop (scan: u64 = comma_at + 1u64) {
+        if scan >= script.len() { break script.len() }
+        if script.byte(scan) == '"' { break scan }
+        continue(scan + 1u64)
+    }
+    if name_quote >= script.len() { return .None }
+    let name_start: u64 = name_quote + 1u64
+    let name_end: u64 = name_start
+    loop {
+        if name_end >= script.len() { break }
+        if signing_is_action_name_byte(script.byte(name_end)) { name_end += 1u64 } else { break }
+    }
+    if name_end == name_start || name_end >= script.len() || script.byte(name_end) != '"' { return .None }
+    let actual: str = script[name_start..name_end].clone()
+    if actual != name { return .None }
+    let close_at: u64 = signing_skip_ws(script, name_end + 1u64)
+    if close_at >= script.len() || script.byte(close_at) != ')' { return .None }
+    Option.Some(script[id_start..id_end].clone())
+}
+
+priv fn signing_collect_action_ids(script: str, name: str, mut ids: Vec<str>) fails { SigningError } {
+    let marker: str = "createServerReference"
+    let seen: u64 = 0u64
+    let at: u64 = 0u64
+    loop {
+        if at >= script.len() { break () }
+        let hit: u64 = try { std.text.find_from(script, marker, at)? } catch { std.NotFound { .. } => break () }
+        seen += 1u64
+        if seen > MAX_ACTION_MATCHES { fail SigningError.ScriptBudget }
+        if signing_parse_action_ref(script, hit + marker.len(), name) is .Some(id) {
+            ids.push(id)
+        }
+        at = hit + marker.len()
+    }
+}
+
+priv fn discover_signing_action(scripts: Vec<str>) -> Option<str> fails { SigningError } {
+    if scripts.len() > MAX_SIGNING_SCRIPTS { fail SigningError.ScriptBudget }
+    let ids: Vec<str> = Vec.new<str>()
+    for script in scripts {
+        if script.len() > MAX_SIGNING_SCRIPT_BYTES { fail SigningError.ScriptTooLarge }
+        signing_collect_action_ids(script, SIGNING_ACTION_NAME, mut ids)?
+    }
+    if ids.is_empty() { return .None }
+    let first: str = ids[0].clone()
+    for id in ids {
+        if id != first { fail SigningError.AmbiguousAction }
+    }
+    Option.Some(first)
+}
+
+priv fn signing_row_payload(line: str) -> Option<str> {
+    let row: str = if line.ends_with("\r") { line[0u64..line.len() - 1u64].clone() } else { line.clone() }
+    let colon: u64 = try { std.text.find(row, ":")? } catch { std.NotFound { .. } => return .None }
+    if colon == 0u64 || colon + 1u64 >= row.len() { return .None }
+    for i in 0u64..colon {
+        let byte: u8 = row.byte(i)
+        if byte < '0' || byte > '9' { return .None }
+    }
+    let payload: str = row[colon + 1u64..].clone()
+    let bytes: Vec<u8> = std.bytes.of_str(payload)
+    let value: std.json.Value = try { std.json.decode_value_bytes(bytes.view_of(), MAX_SIGNING_JSON_DEPTH)? } catch { std.json.Bad { .. } => return .None }
+    if field_count(value, "ok") == 0u64 { return .None }
+    Option.Some(payload)
+}
+
+priv fn signing_group(machine: view str, move download_key: str, move files: Vec<SignedFile>) -> SignedGroup {
+    SignedGroup { machine: machine.to_owned(), download_key, files }
+}
+
+priv fn signing_collect_leaf_files(node: view std.json.Value, mut files: Vec<SignedFile>) fails { SigningError } {
+    match node {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let key: str = keys.get(i).clone()
+                let leaf: Option<str> = values.get(i).as_str()
+                if leaf is .Some(url) {
+                    if !key.ends_with(".torrent") {
+                        if !url.starts_with("https://") { fail SigningError.InvalidMapping }
+                        if files.len() >= MAX_SIGNED_FILES { fail SigningError.ReplyTooLarge }
+                        files.push(SignedFile { filename: key, url })
+                    }
+                } else {
+                    fail SigningError.InvalidMapping
+                }
+            }
+        },
+        _ => fail SigningError.InvalidMapping,
+    }
+}
+
+priv fn signing_collect_files(node: view std.json.Value, depth: u64, machine: view str, mut groups: Vec<SignedGroup>) fails { SigningError } {
+    match node {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                let key: str = keys.get(i).clone()
+                if depth == 0u64 {
+                    signing_collect_files(values.get(i), 1u64, key, mut groups)?
+                } else {
+                    let files: Vec<SignedFile> = Vec.new<SignedFile>()
+                    signing_collect_leaf_files(values.get(i), mut files)?
+                    groups.push(signing_group(machine, key, files))
+                }
+            }
+        },
+        _ => fail SigningError.InvalidMapping,
+    }
+}
+
+priv fn signing_expires_at(data: view std.json.Value) -> Option<str> fails { SigningError } {
+    let .Some(node) = data.get_view("expiresAt") else { return .None }
+    if node is .Null { return .None }
+    let .Some(value) = node.as_str() else { fail SigningError.InvalidExpiry }
+    if rfc3339_epoch_seconds(value) is .None { fail SigningError.InvalidExpiry }
+    Option.Some(value)
+}
+
+priv fn parse_signed_url_reply(text: str) -> SignedUrlReply fails { SigningError } {
+    if text.len() > MAX_SIGNING_REPLY_BYTES { fail SigningError.ReplyTooLarge }
+    let candidates: Vec<str> = Vec.new<str>()
+    for line in text.split("\n") {
+        if signing_row_payload(line) is .Some(payload) {
+            if candidates.is_empty() {
+                candidates.push(payload)
+            } else if candidates[0] != payload {
+                fail SigningError.ConflictingReply
+            }
+        }
+    }
+    if candidates.is_empty() { fail SigningError.MalformedReply }
+    let bytes: Vec<u8> = std.bytes.of_str(candidates[0])
+    let root: std.json.Value = try { std.json.decode_value_bytes(bytes.view_of(), MAX_SIGNING_JSON_DEPTH)? } catch { std.json.Bad { .. } => fail SigningError.MalformedReply }
+    if field_count(root, "ok") != 1u64 { fail SigningError.ConflictingReply }
+    let .Some(ok_node) = root.get_view("ok") else { fail SigningError.MalformedReply }
+    let .Some(ok) = ok_node.as_bool() else { fail SigningError.MalformedReply }
+    if !ok { fail SigningError.Denied }
+    let .Some(data) = root.get_view("data") else { fail SigningError.MalformedReply }
+    let .Some(urls) = data.get_view("signedUrls") else { fail SigningError.MalformedReply }
+    let groups: Vec<SignedGroup> = Vec.new<SignedGroup>()
+    signing_collect_files(urls, 0u64, "", mut groups)?
+    let file_count: u64 = 0u64
+    for group in groups {
+        file_count += group.files.len()
+    }
+    if file_count == 0u64 { fail SigningError.EmptySignedUrls }
+    let expires_at: Option<str> = signing_expires_at(data)?
+    SignedUrlReply { groups, expires_at }
+}
+
+priv fn machine_from_key(download_key: str, platform: str) -> Option<str> {
+    let suffix: str = ""
+    suffix.push("_")
+    suffix.push(platform)
+    if download_key.len() <= suffix.len() { return .None }
+    let at: u64 = download_key.len() - suffix.len()
+    if !std.text.eq_ignore_ascii_case(download_key[at..].clone(), suffix) { return .None }
+    let machine: str = download_key[0u64..at].clone()
+    if machine.is_empty() { return .None }
+    Option.Some(machine)
+}
+
+priv fn select_signed_url(reply: SignedUrlReply, target: SignTarget) -> str fails { SigningError } {
+    let .Some(machine) = machine_from_key(target.download_key, target.platform) else { fail SigningError.InvalidMapping }
+    let found: Option<str> = .None
+    for group in reply.groups {
+        if group.machine == machine && group.download_key == target.download_key {
+            for file in group.files {
+                if file.filename == target.filename {
+                    if found is .Some(url) {
+                        if url != file.url { fail SigningError.AmbiguousFile }
+                    } else {
+                        found = Option.Some(file.url.clone())
+                    }
+                }
+            }
+        }
+    }
+    let .Some(url) = found else { fail SigningError.UnknownFile }
+    url
+}
+
+priv fn signing_request(call: SigningCall) -> HttpRequest fails { SigningError } {
+    if call.action_id.len() < MIN_ACTION_ID_BYTES || call.action_id.len() > MAX_ACTION_ID_BYTES { fail SigningError.InvalidActionId }
+    for i in 0u64..call.action_id.len() {
+        if !signing_is_hex_byte(call.action_id.byte(i)) { fail SigningError.InvalidActionId }
+    }
+    if call.purchase_id.is_empty() || !valid_component(call.purchase_id) { fail SigningError.InvalidPurchase }
+    if call.entitlement_id.is_empty() || !valid_component(call.entitlement_id) { fail SigningError.InvalidEntitlement }
+    let headers: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    headers.push(HttpHeader { name: "Next-Action", value: call.action_id.clone() })
+    headers.push(HttpHeader { name: "Accept", value: "text/x-component" })
+    headers.push(HttpHeader { name: "Content-Type", value: "text/plain;charset=UTF-8" })
+    let entitlement_row: Vec<str> = Vec.new<str>()
+    entitlement_row.push(call.entitlement_id.clone())
+    let body: str = ""
+    body.push("[")
+    body.push(std.json.encode(entitlement_row))
+    body.push("]")
+    let url: str = ""
+    url.push("https://")
+    url.push(call.site_host)
+    url.push("/home/library/")
+    url.push(call.purchase_id)
+    HttpRequest { method: .Post, url, headers, body: Option.Some(body), use_session: true }
+}
+
+priv fn signing_days_from_civil(year: u64, month: u64, day: u64) -> u64 {
+    let shifted_month: i64 = if month > 2u64 { month.to_i64() - 3i64 } else { month.to_i64() + 9i64 }
+    let shifted_year: i64 = if month > 2u64 { year.to_i64() } else { year.to_i64() - 1i64 }
+    let era: i64 = if shifted_year >= 0i64 { shifted_year / 400i64 } else { (shifted_year - 399i64) / 400i64 }
+    let year_of_era: i64 = shifted_year - era * 400i64
+    let day_of_year: i64 = (153i64 * shifted_month + 2i64) / 5i64 + day.to_i64() - 1i64
+    let day_of_era: i64 = year_of_era * 365i64 + year_of_era / 4i64 - year_of_era / 100i64 + day_of_year
+    (era * 146097i64 + day_of_era - 719468i64).to_u64()
+}
+
+priv fn rfc3339_epoch_seconds(value: str) -> Option<u64> {
+    if !valid_timestamp(value) { return .None }
+    let year: u64 = (value.byte(0u64) - '0').to_u64() * 1000u64 + (value.byte(1u64) - '0').to_u64() * 100u64 + (value.byte(2u64) - '0').to_u64() * 10u64 + (value.byte(3u64) - '0').to_u64()
+    let month: u64 = decimal_pair(value, 5u64)
+    let day: u64 = decimal_pair(value, 8u64)
+    let hour: u64 = decimal_pair(value, 11u64)
+    let minute: u64 = decimal_pair(value, 14u64)
+    let second: u64 = decimal_pair(value, 17u64)
+    if year < 1970u64 { return .None }
+    let days: u64 = signing_days_from_civil(year, month, day)
+    let local: u64 = days * 86400u64 + hour * 3600u64 + minute * 60u64 + second
+    let zone_at: u64 = value.len() - 1u64
+    if value.byte(zone_at) == 'Z' || value.byte(zone_at) == 'z' { return Option.Some(local) }
+    let offset_at: u64 = value.len() - 6u64
+    let offset_seconds: u64 = decimal_pair(value, offset_at + 1u64) * 3600u64 + decimal_pair(value, offset_at + 4u64) * 60u64
+    if value.byte(offset_at) == '+' {
+        if local < offset_seconds { return .None }
+        Option.Some(local - offset_seconds)
+    } else {
+        Option.Some(local + offset_seconds)
+    }
+}
+
+priv fn new_signing_cache() -> SigningCache {
+    SigningCache { entries: Vec.new<SigningCacheEntry>() }
+}
+
+priv fn signing_cache_put(mut cache: SigningCache, entitlement_id: str, move reply: SignedUrlReply) {
+    for i in 0u64..cache.entries.len() {
+        if cache.entries[i].entitlement_id == entitlement_id {
+            cache.entries[i].reply = reply
+            return
+        }
+    }
+    if cache.entries.len() >= MAX_SIGNING_CACHE_ENTRIES { cache.entries.clear() }
+    cache.entries.push(SigningCacheEntry { entitlement_id: entitlement_id.clone(), reply })
+}
+
+priv fn signing_cache_url(cache: SigningCache, entitlement_id: str, target: SignTarget, now_seconds: u64) -> Option<str> fails { SigningError } {
+    for entry in cache.entries {
+        if entry.entitlement_id == entitlement_id {
+            if entry.reply.expires_at is .Some(value) {
+                let .Some(expiry) = rfc3339_epoch_seconds(value) else { return .None }
+                if expiry <= now_seconds + SIGNING_REFRESH_MARGIN_SECONDS { return .None }
+            }
+            return Option.Some(select_signed_url(entry.reply, target)?)
+        }
+    }
+    .None
+}
+
+priv fn signing_cache_clear(mut cache: SigningCache) {
+    cache.entries.clear()
+}

@@ -1,0 +1,311 @@
+namespace probes
+
+@derive(Copy, cli.Command)
+struct ProbeCli {
+    count: u64,
+}
+
+@derive(std.Json)
+struct ProbeNested {
+    title: str,
+}
+
+@derive(std.Json)
+struct ProbeDocument {
+    nested: ProbeNested,
+}
+
+const LOCAL_MOCK_SCRIPT: str = r#"from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        expected = ''.join(chr(i) for i in range(33, 127)).replace('+', '+ ', 1)
+        actual = self.headers.get('X-Probe', '')
+        good = actual == expected
+        body = b'ok' if good else b'bad'
+        self.send_response(200 if good else 400)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, fmt, *args):
+        pass
+server = HTTPServer(('127.0.0.1', 0), Handler)
+print('http://127.0.0.1:%d/' % server.server_port, flush=True)
+server.handle_request()
+server.server_close()
+"#
+
+fn curl_config_quote(value: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(value.len + 2u64)
+    out.push_byte(34u8)
+    for i in 0u64..value.len {
+        let byte: u8 = value.byte(i)
+        if byte == 34u8 || byte == 92u8 { out.push_byte(92u8) }
+        out.push_byte(byte)
+    }
+    out.push_byte(34u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+fn safe_header_value(value: str) -> bool {
+    if value.len == 0u64 { return false }
+    if value.byte(0u64) == 32u8 || value.byte(value.len - 1u64) == 32u8 { return false }
+    for i in 0u64..value.len {
+        let byte: u8 = value.byte(i)
+        if byte < 32u8 || byte > 126u8 { return false }
+    }
+    true
+}
+
+@derive(Copy)
+enum ProbeError {
+    Invalid,
+}
+
+fn probe_value(value: u64) -> u64 fails { ProbeError } {
+    if value == 0 { fail .Invalid } else { value }
+}
+
+test "CLI derives and parses typed arguments" {
+    let parsed: ProbeCli = cli.parse<ProbeCli>(["--count", "64"])?
+    assert parsed.count == 64u64
+}
+
+test "base64 decodes UTF-8 and rejects noncanonical padding bits" {
+    let decoded: Vec<u8> = std.enc.base64_decode_vec("Q2Fmw6k=", std.enc.Base64.Standard)?
+    assert std.text.from_utf8_lossy(decoded.view_of()) == "Café"
+    let rejected: bool = try { let _ = std.enc.base64_decode_vec("Zh==", std.enc.Base64.Standard)?; false } catch { std.Malformed { .. } => true }
+    assert rejected
+}
+
+test "typed records and typed errors compile and run" {
+    let good: u64 = probe_value(7)?
+    assert good == 7
+    let rejected: bool = try { let _ = probe_value(0)?; false } catch { ProbeError.Invalid => true }
+    assert rejected
+}
+
+test "JSON decodes nested Unicode values" {
+    let doc: ProbeDocument = std.json.decode<ProbeDocument>(r#"{"nested":{"title":"Café 日本語"}}"#)?
+    assert doc.nested.title == "Café 日本語"
+}
+
+test "atomic replacement and private POSIX directory mode" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-probe")?
+        let root: str = std.r#test.TempDir.path(dir)
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = std.path.join(root, "space and café 日本語.epub")
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("old"))?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str("new"))?
+        assert std.sys.Fs.read_text(path)? == "new"
+        if std.os.linux() {
+            let private_dir: str = std.path.join(root, "private")
+            std.sys.Fs.create_dir_mode(private_dir, 0o700u32)?
+            let meta: std.sys.Stat = std.sys.Fs.stat(private_dir)?
+            assert meta.mode & 511u16 == 448u16
+            let private_file: str = std.path.join(private_dir, "secret café with spaces.bin")
+            let private_fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(private_file), .CreateNew, 0o600u32)?
+            defer std.sys.Fs.close_quiet(move private_fd)
+            std.sys.Fs.write_all(private_fd, std.bytes.of_str("temporary secret"))?
+            let file_meta: std.sys.Stat = std.sys.Fs.stat(private_file)?
+            assert file_meta.mode & 511u16 == 384u16
+        }
+    }
+}
+
+test "64 MiB file uses bounded Blood SHA-256 and direct md5sum hashing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-probe")?
+        let root: str = std.r#test.TempDir.path(dir)
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path: str = std.path.join(root, "large café with spaces.bin")
+        let output = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move output)
+        let block: Vec<u8> = Vec.filled<u8>(65536u64, 97u8)
+        for _ in 0u64..1024u64 {
+            std.sys.Fs.write_all(output, block.view_of())?
+        }
+
+        let input = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move input)
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096u64)
+        let sha: std.crypto.Sha256 = std.crypto.Sha256.new()
+        let total: u64 = 0
+        let heap_before: u64 = std.perf.heap_bytes()
+        loop {
+            let got: u64 = std.sys.Fs.read_some(input, mut chunk)?
+            if got == 0u64 { break () }
+            total += got
+            sha.update(chunk.view_of())
+            chunk.clear()
+        }
+        let heap_after: u64 = std.perf.heap_bytes()
+        assert heap_after - heap_before <= 4096u64
+        assert chunk.cap() <= 4096u64
+        assert total == 67108864u64
+        assert std.enc.hex_str(sha.finish()) == "fae972222d455a2eaee1661ad9625502ec3bfc5ec38b87a6eec5afd5107331b5"
+        let md5_heap_before: u64 = std.perf.heap_bytes()
+        let md5_command = std.sys.command("md5sum")
+        std.sys.arg(mut md5_command, "--binary")
+        std.sys.arg(mut md5_command, "--")
+        std.sys.arg(mut md5_command, path)
+        let md5_output: std.sys.Output = std.sys.Process.run_status(md5_command)?
+        let md5_heap_after: u64 = std.perf.heap_bytes()
+        assert md5_output.status is .Code { code: 0u8 }
+        assert md5_output.stdout.starts_with("6488f52f2d2351fa5ca1f6410df8684d")
+        assert md5_output.stderr.is_empty()
+        assert md5_heap_after - md5_heap_before <= 524288u64
+    }
+}
+
+test "curl is invoked directly with argv and reports separate streams and status" {
+    provide { std.sys.Host } {
+        let version = std.sys.command("curl")
+        std.sys.arg(mut version, "--version")
+        let ok: std.sys.Output = std.sys.Process.run_status(version)?
+        assert ok.status is .Code { code: 0u8 }
+        assert ok.stdout.starts_with("curl ")
+
+        let invalid = std.sys.command("curl")
+        std.sys.arg(mut invalid, "--definitely-not-a-curl-option")
+        let bad: std.sys.Output = std.sys.Process.run_status(invalid)?
+        assert bad.status is .Code { code } && code != 0u8
+        assert bad.stdout.is_empty() && !bad.stderr.is_empty()
+    }
+}
+
+test "curl config can arrive on child stdin without network access" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("curl")
+        std.sys.arg(mut cmd, "--config")
+        std.sys.arg(mut cmd, "-")
+        std.sys.arg(mut cmd, "--version")
+        let child = std.sys.spawn_stdin(cmd)?
+        let write_result: Option<std.sys.IoError> = try {
+            child.write_all("silent\n")?
+            Option.None
+        } catch { e => Option.Some(e) }
+        if write_result is .Some(error) {
+            std.sys.PipeChild.abort(move child)
+            fail error
+        }
+        let output: std.sys.Output = std.sys.PipeChild.close(move child)?
+        assert output.status is .Code { code: 0u8 }
+        assert output.stdout.starts_with("curl ")
+        assert output.stderr.is_empty()
+    }
+}
+
+test "test clock advances through sleep without waiting" {
+    provide { std.sys.Clock.Test } {
+        let before: u64 = std.sys.Clock.now()
+        std.time.sleep(std.time.millis(5i64))
+        let after: u64 = std.sys.Clock.now()
+        assert after == before + 5_000_000u64
+    }
+}
+
+test "std.crypto MD5 one-shot matches a small vector" {
+    assert std.enc.hex_str(std.crypto.md5("hello")) == "5d41402abc4b2a76b9719d911017c592"
+}
+
+test "abort cancels a child process and reaps it" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("sleep")
+        std.sys.arg(mut cmd, "30")
+        let child = std.sys.spawn_stdin(cmd)?
+        let pid: u32 = child.pid()
+        assert pid > 0u32
+        std.sys.PipeChild.abort(move child)
+        let alive: bool = try { std.sys.Process.kill(pid.to_u64(), 0i32)?; true } catch { std.os.Errno { .. } => false }
+        assert !alive
+    }
+}
+
+test "loopback curl receives quoted secret config only on stdin" {
+    provide { std.sys.Host } {
+        let python: str = if std.os.windows() { "python" } else { "python3" }
+        let server_cmd = std.sys.command(python)
+        std.sys.arg(mut server_cmd, "-u")
+        std.sys.arg(mut server_cmd, "-c")
+        std.sys.arg(mut server_cmd, LOCAL_MOCK_SCRIPT)
+        let server = std.sys.spawn_stdin(server_cmd)?
+
+        let ready: std.bytes.Bytes = std.bytes.Bytes.new()
+        let ready_bytes: u64 = 0u64
+        let ready_error: Option<std.sys.IoError> = try {
+            ready_bytes = server.read_within(mut ready, 5_000_000_000u64)?
+            Option.None
+        } catch { e => Option.Some(e) }
+        if ready_error is .Some(error) {
+            std.sys.PipeChild.abort(move server)
+            fail error
+        }
+        if ready_bytes == 0u64 {
+            std.sys.PipeChild.abort(move server)
+            assert false
+        }
+        let url: str = std.text.from_utf8_lossy(ready.view_of()).trim()
+
+        let secret_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        for byte in 33u64..127u64 {
+            secret_bytes.push_byte(byte.to_u8())
+            if byte == 43u64 { secret_bytes.push_byte(32u8) }
+        }
+        let secret: str = std.text.from_utf8_lossy(secret_bytes.view_of())
+        let header: str = "X-Probe: ${secret}"
+        assert safe_header_value(header)
+        assert !safe_header_value("bad\rvalue")
+        assert !safe_header_value("bad\nvalue")
+        assert !safe_header_value("bad\tvalue")
+        assert !safe_header_value(" leading")
+        assert !safe_header_value("trailing ")
+        assert !safe_header_value("café")
+        let nul_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+        nul_bytes.push_str("bad")
+        nul_bytes.push_byte(0u8)
+        nul_bytes.push_str("value")
+        assert !safe_header_value(std.text.from_utf8_lossy(nul_bytes.view_of()))
+        let config: std.bytes.Bytes = std.bytes.Bytes.new()
+        config.push_str("url = ")
+        config.push_str(curl_config_quote(url))
+        config.push_byte(10u8)
+        config.push_str("header = ")
+        config.push_str(curl_config_quote(header))
+        config.push_byte(10u8)
+
+        let curl = std.sys.command("curl")
+        std.sys.arg(mut curl, "--silent")
+        std.sys.arg(mut curl, "--show-error")
+        std.sys.arg(mut curl, "--max-time")
+        std.sys.arg(mut curl, "5")
+        std.sys.arg(mut curl, "--config")
+        std.sys.arg(mut curl, "-")
+        std.sys.arg(mut curl, "--write-out")
+        std.sys.arg(mut curl, "%{http_code}")
+        for arg in curl.args { assert !arg.contains(secret) }
+        let client = try { std.sys.spawn_stdin(curl)? } catch { e => { std.sys.PipeChild.abort(move server); fail e } }
+        let write_error: Option<std.sys.IoError> = try {
+            client.write_all(config.view_of())?
+            Option.None
+        } catch { e => Option.Some(e) }
+        if write_error is .Some(error) {
+            std.sys.PipeChild.abort(move client)
+            std.sys.PipeChild.abort(move server)
+            fail error
+        }
+        let output: std.sys.Output = try { std.sys.PipeChild.close(move client)? } catch {
+            e => { std.sys.PipeChild.abort(move server); fail e },
+        }
+        if !(output.status is .Code { code: 0u8 }) {
+            std.sys.PipeChild.abort(move server)
+            assert false
+        }
+        assert output.stdout == "ok200"
+        assert output.stderr.is_empty()
+        let mock_output: std.sys.Output = std.sys.PipeChild.close(move server)?
+        assert mock_output.status is .Code { code: 0u8 }
+        assert mock_output.stderr.is_empty()
+    }
+}

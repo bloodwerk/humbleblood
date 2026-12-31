@@ -1,0 +1,428 @@
+namespace humbleblood
+
+@derive(std.Eq, Copy, std.Json)
+priv enum PlanActionKind {
+    SkipVerified,
+    DownloadMissing,
+    ResumePartial,
+    ReviewChanged,
+    Unavailable,
+    Conflict,
+    VerifyLocal,
+    ReuseContent,
+}
+
+@derive(std.Eq, Copy)
+priv enum ObservationKind {
+    Regular,
+    NonRegular,
+}
+
+@derive(std.Eq)
+priv struct PlanAsset {
+    asset_id: str,
+    revision: u64,
+    relative_path: str,
+    format: str,
+    platform: str,
+    size_bytes: Option<u64>,
+    publisher_sha256: Option<str>,
+    publisher_md5: Option<str> = .None,
+    available: bool,
+}
+
+@derive(std.Eq)
+priv struct PlanLocal {
+    asset_id: str,
+    revision: u64,
+    relative_path: str,
+    size_bytes: u64,
+    sha256: Option<str>,
+    status: ArtifactStatus,
+    partial: bool,
+    publisher_md5: Option<str> = .None,
+    integrity_status: IntegrityStatus = .LocalOnly,
+}
+@derive(std.Eq)
+priv struct PathObservation {
+    relative_path: str,
+    kind: ObservationKind,
+    size_bytes: Option<u64>,
+    sha256: Option<str>,
+}
+
+priv struct PlanFilter {
+    formats: Vec<str>,
+    platforms: Vec<str>,
+}
+
+@derive(std.Eq, std.Json)
+priv struct PlanAction {
+    action: PlanActionKind,
+    asset_id: str,
+    relative_path: str,
+    size_bytes: Option<u64>,
+    reason: str,
+    reuse_asset_id: Option<str>,
+}
+
+@derive(std.Json)
+priv struct BackupDryRun {
+    schema_version: u64,
+    generation: u64,
+    scan_state: str,
+    asset_revisions: u64,
+    local_artifacts: u64,
+    formats: Vec<str>,
+    actions: Vec<PlanAction>,
+}
+
+priv fn plan_action(kind: PlanActionKind, asset: PlanAsset, reason: str, reuse_asset_id: Option<str>) -> PlanAction {
+    PlanAction {
+        action: kind,
+        asset_id: asset.asset_id.clone(),
+        relative_path: asset.relative_path.clone(),
+        size_bytes: asset.size_bytes,
+        reason: reason.clone(),
+        reuse_asset_id: reuse_asset_id.clone(),
+    }
+}
+
+priv fn valid_publisher_hash(asset: PlanAsset) -> Option<str> {
+    let .Some(hash) = asset.publisher_sha256 else { return .None }
+    let normalized: str = std.text.ascii_lower_str(hash)
+    if is_sha256_hex(normalized) { Option.Some(normalized) } else { .None }
+}
+
+priv fn valid_publisher_md5(asset: PlanAsset) -> Option<str> {
+    let .Some(hash) = asset.publisher_md5 else { return .None }
+    let normalized: str = std.text.ascii_lower_str(hash)
+    if is_md5_hex(normalized) { Option.Some(normalized) } else { .None }
+}
+
+priv fn matches_filter(value: str, filters: Vec<str>) -> bool {
+    if filters.is_empty() { return true }
+    for filter in filters {
+        if std.text.ascii_lower_str(value) == std.text.ascii_lower_str(filter) { return true }
+    }
+    false
+}
+
+priv fn has_path_conflict(asset: PlanAsset, assets: Vec<PlanAsset>) -> bool {
+    for other in assets {
+        if other.asset_id != asset.asset_id && std.text.ascii_lower_str(other.relative_path) == std.text.ascii_lower_str(asset.relative_path) { return true }
+    }
+    false
+}
+
+priv fn action_for_asset(asset: PlanAsset, assets: Vec<PlanAsset>, locals: Vec<PlanLocal>, observations: Vec<PathObservation>) -> PlanAction {
+    if asset.asset_id.is_empty() || !relative_path_is_safe(asset.relative_path) || has_path_conflict(asset, assets) {
+        return plan_action(.Conflict, asset, "unsafe identity or colliding destination", .None)
+    }
+    let id_count: u64 = 0u64
+    for other in assets {
+        if other.asset_id == asset.asset_id { id_count += 1u64 }
+    }
+    if id_count > 1u64 { return plan_action(.Conflict, asset, "duplicate asset identity", .None) }
+
+    let local_found: bool = false
+    let local_conflict: bool = false
+    let local_revision: u64 = 0u64
+    let local_path: str = ""
+    let local_size: u64 = 0u64
+    let local_hash: Option<str> = .None
+    let local_status: ArtifactStatus = .Missing
+    let local_partial: bool = false
+    let local_publisher_md5: Option<str> = .None
+    let local_integrity_status: IntegrityStatus = .LocalOnly
+    for local in locals {
+        if local.asset_id == asset.asset_id {
+            if !local_found || local.revision > local_revision {
+                local_found = true
+                local_revision = local.revision
+                local_path = local.relative_path.clone()
+                local_size = local.size_bytes
+                local_hash = local.sha256.clone()
+                local_status = local.status
+                local_partial = local.partial
+                local_publisher_md5 = local.publisher_md5.clone()
+                local_integrity_status = local.integrity_status
+                local_conflict = false
+            } else if local.revision == local_revision {
+                local_conflict = true
+            }
+        }
+    }
+    if local_conflict { return plan_action(.Conflict, asset, "ambiguous local records", .None) }
+    if local_found {
+        if local_status == .Changed { return plan_action(.ReviewChanged, asset, "local content changed", .None) }
+        if local_revision > asset.revision { return plan_action(.ReviewChanged, asset, "local revision is newer than cached metadata", .None) }
+        if local_revision == asset.revision {
+            if local_path != asset.relative_path { return plan_action(.ReviewChanged, asset, "same revision has a different destination", .None) }
+            if local_partial {
+                return if asset.available { plan_action(.ResumePartial, asset, "matching partial artifact", .None) } else { plan_action(.Unavailable, asset, "partial artifact cannot be resumed while unavailable", .None) }
+            }
+            if local_status != .Missing {
+                if local_integrity_status == .Corrupt { return plan_action(.ReviewChanged, asset, "local artifact has a recorded integrity failure", .None) }
+                let expected_md5: str = valid_publisher_md5(asset).unwrap_or("")
+                let actual_md5: str = std.text.ascii_lower_str(local_publisher_md5.clone().unwrap_or(""))
+                if expected_md5 != "" && actual_md5 == expected_md5 && local_integrity_status == .PublisherVerified && asset.size_bytes.unwrap_or(local_size) == local_size {
+                    return plan_action(.SkipVerified, asset, "publisher md5 verified and size matches", .None)
+                }
+                let expected_hash: Option<str> = valid_publisher_hash(asset)
+                if expected_hash is .Some(hash) {
+                    if local_hash is .Some(actual) && std.text.ascii_lower_str(actual) == hash && asset.size_bytes.unwrap_or(local_size) == local_size {
+                        return plan_action(.SkipVerified, asset, "publisher hash and size match", .None)
+                    }
+                    return plan_action(.ReviewChanged, asset, "local content does not match publisher metadata", .None)
+                }
+                return plan_action(.VerifyLocal, asset, "publisher hash unavailable; local verification is required", .None)
+            }
+        }
+    }
+
+    let observation_found: bool = false
+    let observation_conflict: bool = false
+    let observation_kind: ObservationKind = .NonRegular
+    let observation_size: Option<u64> = .None
+    let observation_hash: Option<str> = .None
+    for observation in observations {
+        if std.text.ascii_lower_str(observation.relative_path) == std.text.ascii_lower_str(asset.relative_path) {
+            if observation_found { observation_conflict = true }
+            observation_found = true
+            observation_kind = observation.kind
+            observation_size = observation.size_bytes
+            observation_hash = observation.sha256.clone()
+        }
+    }
+    if observation_conflict { return plan_action(.Conflict, asset, "duplicate filesystem observations", .None) }
+    if observation_found {
+        if observation_kind != .Regular { return plan_action(.Conflict, asset, "destination is not a regular file", .None) }
+        if asset.size_bytes is .Some(expected_size) && observation_size is .Some(actual_size) && expected_size != actual_size {
+            return plan_action(.ReviewChanged, asset, "existing file size differs", .None)
+        }
+        if valid_publisher_hash(asset) is .Some(expected_hash) {
+            if observation_hash is .Some(actual_hash) && std.text.ascii_lower_str(actual_hash) == expected_hash {
+                return plan_action(.SkipVerified, asset, "existing file matches publisher hash", .None)
+            }
+            return plan_action(.ReviewChanged, asset, "existing file hash differs or is unavailable", .None)
+        }
+        return plan_action(.VerifyLocal, asset, "existing file has no publisher hash", .None)
+    }
+    if !asset.available { return plan_action(.Unavailable, asset, "asset is unavailable", .None) }
+    plan_action(.DownloadMissing, asset, "no local artifact exists", .None)
+}
+
+priv fn action_priority(kind: PlanActionKind) -> u64 {
+    match kind {
+        .DownloadMissing => 0u64,
+        .ResumePartial => 1u64,
+        .ReuseContent => 2u64,
+        .VerifyLocal => 3u64,
+        .ReviewChanged => 4u64,
+        .Conflict => 5u64,
+        .Unavailable => 6u64,
+        .SkipVerified => 7u64,
+    }
+}
+
+priv fn string_less(left: str, right: str) -> bool {
+    let common: u64 = if left.len() < right.len() { left.len() } else { right.len() }
+    for i in 0u64..common {
+        if left.byte(i) < right.byte(i) { return true }
+        if left.byte(i) > right.byte(i) { return false }
+    }
+    left.len() < right.len()
+}
+
+priv fn action_before(left: PlanAction, right: PlanAction) -> bool {
+    let left_priority: u64 = action_priority(left.action)
+    let right_priority: u64 = action_priority(right.action)
+    if left_priority != right_priority { return left_priority < right_priority }
+    if left.size_bytes is .Some(left_size) && right.size_bytes is .Some(right_size) && left_size != right_size { return left_size < right_size }
+    if left.size_bytes is .Some(_) && right.size_bytes is .None { return true }
+    if left.size_bytes is .None && right.size_bytes is .Some(_) { return false }
+    string_less(left.asset_id, right.asset_id)
+}
+
+priv fn find_action(actions: Vec<PlanAction>, asset_id: str) -> Option<PlanActionKind> {
+    for action in actions {
+        if action.asset_id == asset_id { return Option.Some(action.action) }
+    }
+    Option.None
+}
+
+priv fn find_asset(assets: Vec<PlanAsset>, asset_id: str) -> Option<PlanAsset> {
+    for asset in assets {
+        if asset.asset_id == asset_id {
+            return Option.Some(PlanAsset { asset_id: asset.asset_id.clone(), revision: asset.revision, relative_path: asset.relative_path.clone(), format: asset.format.clone(), platform: asset.platform.clone(), size_bytes: asset.size_bytes, publisher_sha256: asset.publisher_sha256.clone(), available: asset.available })
+        }
+    }
+    Option.None
+}
+
+priv fn duplicate_representative(asset: PlanAsset, assets: Vec<PlanAsset>, actions: Vec<PlanAction>) -> Option<str> {
+    let .Some(size) = asset.size_bytes else { return .None }
+    let .Some(hash) = valid_publisher_hash(asset) else { return .None }
+    let representative: Option<str> = .None
+    for other in assets {
+        if other.asset_id == asset.asset_id || !string_less(other.asset_id, asset.asset_id) { continue }
+        if other.size_bytes != Option.Some(size) || valid_publisher_hash(other) != Option.Some(hash.clone()) { continue }
+        if find_action(actions, other.asset_id) is .Some(kind) && (kind == .DownloadMissing || kind == .SkipVerified) {
+            if representative is .None || representative is .Some(current) && string_less(other.asset_id, current) { representative = Option.Some(other.asset_id.clone()) }
+        }
+    }
+    representative
+}
+
+priv fn plan_backup(assets: Vec<PlanAsset>, locals: Vec<PlanLocal>, observations: Vec<PathObservation>, filter: PlanFilter) -> Vec<PlanAction> {
+    let actions: Vec<PlanAction> = Vec.new<PlanAction>()
+    for asset in assets {
+        if !matches_filter(asset.format, filter.formats) || !matches_filter(asset.platform, filter.platforms) { continue }
+        actions.push(action_for_asset(asset, assets, locals, observations))
+    }
+    let deduplicated: Vec<PlanAction> = Vec.new<PlanAction>()
+    for action in actions {
+        if action.action == .DownloadMissing {
+            if find_asset(assets, action.asset_id) is .Some(asset) && duplicate_representative(asset, assets, actions) is .Some(representative) {
+                deduplicated.push(PlanAction { action: .ReuseContent, asset_id: action.asset_id.clone(), relative_path: action.relative_path.clone(), size_bytes: action.size_bytes, reason: "identical publisher hash and size; preserve the logical association", reuse_asset_id: Option.Some(representative) })
+            } else {
+                deduplicated.push(PlanAction { action: action.action, asset_id: action.asset_id.clone(), relative_path: action.relative_path.clone(), size_bytes: action.size_bytes, reason: action.reason.clone(), reuse_asset_id: action.reuse_asset_id.clone() })
+            }
+        } else {
+            deduplicated.push(PlanAction { action: action.action, asset_id: action.asset_id.clone(), relative_path: action.relative_path.clone(), size_bytes: action.size_bytes, reason: action.reason.clone(), reuse_asset_id: action.reuse_asset_id.clone() })
+        }
+    }
+    for i in 1u64..deduplicated.len() {
+        let position: u64 = i
+        loop {
+            if position == 0u64 { break }
+            let should_swap: bool = match (deduplicated.get_view(position), deduplicated.get_view(position - 1u64)) {
+                (.Some(current), .Some(previous)) => action_before(current, previous),
+                _ => false,
+            }
+            if !should_swap { break }
+            deduplicated.swap(position, position - 1u64)
+            position -= 1u64
+        }
+    }
+    deduplicated
+}
+
+priv fn parse_backup_formats(raw: Option<str>) -> Vec<str> fails { Fault } {
+    let formats: Vec<str> = Vec.new<str>()
+    if raw is .None { return formats }
+    if raw is .Some(value) && value.is_empty() { fail Fault.InvalidBackupFilter }
+    if raw is .Some(value) {
+        for part in value.split(",") {
+            let format: str = std.text.ascii_lower_str(part)
+            if format != "epub" && format != "pdf" && format != "cbz" { fail Fault.InvalidBackupFilter }
+            let duplicate: bool = false
+            for existing in formats {
+                if existing == format { duplicate = true }
+            }
+            if !duplicate { formats.push(format) }
+        }
+    }
+    formats
+}
+
+priv fn plan_assets_from_state(state: Inventory) -> Vec<PlanAsset> {
+    let assets: Vec<PlanAsset> = Vec.new<PlanAsset>()
+    for row in state.assets {
+        let is_latest: bool = true
+        for other in state.assets {
+            if other.asset_id == row.asset_id && other.revision > row.revision { is_latest = false }
+        }
+        if is_latest && row.format != "" {
+            assets.push(PlanAsset {
+                asset_id: row.asset_id.clone(),
+                revision: row.revision,
+                relative_path: row.relative_path.clone(),
+                format: row.format.clone(),
+                platform: row.platform.clone(),
+                size_bytes: row.size_bytes,
+                publisher_sha256: row.sha256.clone(),
+                publisher_md5: row.publisher_md5.clone(),
+                available: row.available,
+            })
+        }
+    }
+    assets
+}
+
+priv fn plan_locals_from_state(archive: str, state: Inventory) -> Vec<PlanLocal> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let locals: Vec<PlanLocal> = Vec.new<PlanLocal>()
+    for artifact in state.local_artifacts {
+        if artifact.asset_id is .Some(owner) {
+            let revision: u64 = 0u64
+            let matched: bool = false
+            for row in state.assets {
+                if row.asset_id == owner && row.relative_path == artifact.relative_path {
+                    revision = row.revision
+                    matched = true
+                }
+            }
+            if matched {
+                let path: str = std.path.join(archive, artifact.relative_path)
+                let present: bool = std.sys.Fs.exists(path)? && std.sys.Fs.stat(path)?.kind == std.sys.FileKind.File
+                let status: ArtifactStatus = if present { artifact.verification_status } else { .Missing }
+                locals.push(PlanLocal {
+                    asset_id: owner.clone(),
+                    revision,
+                    relative_path: artifact.relative_path.clone(),
+                    size_bytes: artifact.size_bytes,
+                    sha256: Option.Some(artifact.sha256.clone()),
+                    status,
+                    partial: false,
+                    publisher_md5: artifact.publisher_md5.clone(),
+                    integrity_status: artifact.integrity_status,
+                })
+            }
+        }
+    }
+    locals
+}
+
+priv fn observe_asset_paths(archive: str, state: Inventory) -> Vec<PathObservation> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let observations: Vec<PathObservation> = Vec.new<PathObservation>()
+    for row in state.assets {
+        let is_latest: bool = true
+        for other in state.assets {
+            if other.asset_id == row.asset_id && other.revision > row.revision { is_latest = false }
+        }
+        if is_latest && row.format != "" {
+            let path: str = std.path.join(archive, row.relative_path)
+            if std.sys.Fs.exists(path)? {
+                let stat: std.sys.Stat = std.sys.Fs.stat(path)?
+                if stat.kind == std.sys.FileKind.File {
+                    observations.push(PathObservation { relative_path: row.relative_path.clone(), kind: .Regular, size_bytes: Option.Some(stat.len), sha256: .None })
+                } else {
+                    observations.push(PathObservation { relative_path: row.relative_path.clone(), kind: .NonRegular, size_bytes: .None, sha256: .None })
+                }
+            }
+        }
+    }
+    observations
+}
+
+priv fn scan_state_name(state: Inventory) -> str {
+    if state.last_scan_at is .None { return "never_scanned" }
+    if state.last_scan_complete { "inventory_present" } else { "incomplete_scan" }
+}
+
+priv fn backup_dry_run(archive: str, state: Inventory, formats: Vec<str>) -> BackupDryRun needs { std.sys.Fs } fails { std.sys.IoError } {
+    let assets: Vec<PlanAsset> = plan_assets_from_state(state)
+    let locals: Vec<PlanLocal> = plan_locals_from_state(archive, state)?
+    let observations: Vec<PathObservation> = observe_asset_paths(archive, state)?
+    let filter: PlanFilter = PlanFilter { formats: formats.clone(), platforms: Vec.new<str>() }
+    BackupDryRun {
+        schema_version: 1u64,
+        generation: state.generation,
+        scan_state: scan_state_name(state),
+        asset_revisions: state.assets.len(),
+        local_artifacts: state.local_artifacts.len(),
+        formats: formats.clone(),
+        actions: plan_backup(assets, locals, observations, filter),
+    }
+}
