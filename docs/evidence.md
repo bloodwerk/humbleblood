@@ -98,11 +98,16 @@ the tested target.**
 | ac-0004 | Satisfied (loopback transport policy, secret isolation, validated resume, integrity quarantine, crash recovery, verified books never overwritten) |
 | ac-0005 | Satisfied (mocked scan, exact signing, download, and repeat skip pass; live access disabled by default; denial terminal) |
 | ac-0006 | Satisfied on Linux x86_64 (pinned CI, archive contents, checksums, notices, documented usage, compiler-free smoke). Windows waived (recorded deviation) |
-| ac-0007 | **Blocked** (see below) |
+| ac-0007 | **Waived by owner decision; deferred** (blocked on authorization, see below) |
 
 ## Full downloader authorization gate (ac-0007)
 
 **Status: blocked. Live validation is not claimed.**
+
+Owner decision (recorded in the task ledger, 2026-12-30): the full downloader live
+validation is deferred and the task is accepted for the offline MVP scope. The
+criterion ac-0007 is waived for this task and carried forward as follow-up work behind
+the same authorization gate.
 
 The full downloader requires, per the brief and ac-0007: separately approved and
 provider-authorized live evidence for one legitimate asset downloaded and verified, a
