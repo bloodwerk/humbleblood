@@ -12,6 +12,8 @@ test "CLI parses init and status and rejects unknown options" {
     assert verified.command is humbleblood.cli.Subcommand.Verify
     let listed: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["library", "list"])?
     assert listed.command is humbleblood.cli.Subcommand.Library { command: .List }
+    let synced: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["library", "sync"])?
+    assert synced.command is humbleblood.cli.Subcommand.Library { command: .Sync }
     let exported: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["export", "--format", "csv"])?
     assert exported.command is humbleblood.cli.Subcommand.Export { format } && format == "csv"
     let backup: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["backup", "--dry-run", "--format", "epub,pdf"])?
@@ -36,6 +38,15 @@ test "CLI parses the offline auth lifecycle commands" {
     assert auth_test.command is humbleblood.cli.Subcommand.Auth { command: .Test }
 }
 
+test "CLI parses the P1 doctor, search, and download commands" {
+    let doctor: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["doctor"])?
+    assert doctor.command is humbleblood.cli.Subcommand.Doctor
+    let searched: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["library", "search", "First"])?
+    assert searched.command is humbleblood.cli.Subcommand.Library { command: .Search { query } } && query == "First"
+    let download: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["download", "book-1"])?
+    assert download.command is humbleblood.cli.Subcommand.Download { id } && id == "book-1"
+}
+
 test "path precedence is CLI then environment then config then default" {
     assert selected_path(.Some("~/from-cli"), .Some("/env"), "/config", "/home/test")? == "/home/test/from-cli"
     assert selected_path(.None, .Some("~/from-env"), "/config", "/home/test")? == "/home/test/from-env"
@@ -45,7 +56,7 @@ test "path precedence is CLI then environment then config then default" {
 test "default config path honors XDG and rejects a relative XDG home" {
     assert config_path("/home/test", .Some("/state/config"))? == "/state/config/humbleblood/config.toml"
     assert config_path("/home/test", .None)? == "/home/test/.config/humbleblood/config.toml"
-    let rejected: bool = try { let _ = config_path("/home/test", .Some("relative"))?; false } catch { Fault.ConfigHomeNotAbsolute => true, Fault.HomeUnavailable => false, Fault.EmptyPath => false, Fault.ArchiveNotDirectory => false, Fault.InvalidExportFormat => false, Fault.UnsupportedImportFormat => false, Fault.InvalidBackupFilter => false, Fault.LiveOperationDisabled => false, Fault.AuthTestBlocked => false }
+    let rejected: bool = try { let _ = config_path("/home/test", .Some("relative"))?; false } catch { Fault.ConfigHomeNotAbsolute => true, Fault.HomeUnavailable => false, Fault.EmptyPath => false, Fault.ArchiveNotDirectory => false, Fault.InvalidExportFormat => false, Fault.UnsupportedImportFormat => false, Fault.InvalidBackupFilter => false, Fault.LiveOperationDisabled => false, Fault.UnknownAsset => false }
     assert rejected
 }
 

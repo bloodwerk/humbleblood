@@ -1,0 +1,19 @@
+namespace humbleblood
+
+priv fn gate_error_is(live_enabled: bool, owner_authorized: bool, access_verified: bool, expected: ProviderGateError) -> bool {
+    let result: Result<(), ProviderGateError> = try { gate_check(live_enabled, owner_authorized, access_verified)? }
+    if result is .Err(error) { error == expected } else { false }
+}
+
+test "provider gate requires live opt-in, owner authorization and verified access" {
+    assert gate_error_is(false, true, true, .LiveDisabled)
+    assert gate_error_is(true, false, true, .OwnerAuthorizationMissing)
+    assert gate_error_is(true, true, false, .ProviderAccessUnverified)
+}
+
+test "authorized live gate opens with live enabled and stays closed when disabled" {
+    let open_ok: bool = try { require_live(true)?; true } catch { _ => false }
+    assert open_ok
+    let disabled: bool = try { require_live(false)?; false } catch { ProviderGateError.LiveDisabled => true, _ => false }
+    assert disabled
+}

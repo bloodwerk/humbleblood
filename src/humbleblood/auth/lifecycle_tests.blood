@@ -1,0 +1,41 @@
+namespace humbleblood.auth
+
+test "authorized auth test reaches the credential store rather than being gate-blocked" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-auth-gate")?
+        let root: str = std.r#test.TempDir.path(dir)
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.path.join(root, "credentials")
+        let reached: bool = try { test_live_auth(true, "file", base)?; false } catch {
+            StoreError.Missing => true,
+            StoreError.UnsafePermissions => true,
+            StoreError.Invalid => true,
+            StoreError.BackendUnavailable => true,
+            StoreError.IoFailure => true,
+            _ => false,
+        }
+        assert reached
+    }
+}
+
+test "disabled auth test gate rejects before credential storage access" {
+    provide { std.os.Libc, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-auth-disabled")?
+        let root: str = std.r#test.TempDir.path(dir)
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let base: str = std.path.join(root, "credentials")
+        let rejected: bool = try { test_live_auth(false, "file", base)?; false } catch {
+            humbleblood.ProviderGateError.LiveDisabled => true,
+            humbleblood.ProviderGateError.OwnerAuthorizationMissing => false,
+            humbleblood.ProviderGateError.ProviderAccessUnverified => false,
+            humbleblood.ProviderGateError.AdapterUnavailable => false,
+            StoreError.Missing => false,
+            StoreError.Invalid => false,
+            StoreError.UnsafePermissions => false,
+            StoreError.BackendUnavailable => false,
+            StoreError.IoFailure => false,
+        }
+        assert rejected
+        assert !std.sys.Fs.exists(base)?
+    }
+}

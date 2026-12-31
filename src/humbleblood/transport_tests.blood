@@ -58,6 +58,11 @@ test "transport policy has fail-closed defaults and fake-time pacing" {
     let policy: TransportPolicy = default_transport_policy()
     assert !policy.allow_loopback_http
     assert policy.allowed_https_hosts.is_empty()
+    let loopback: HttpRequest = HttpRequest { method: .Get, url: "http://127.0.0.1:8080/", headers: [], body: .None, use_session: false }
+    let provider: HttpRequest = HttpRequest { method: .Get, url: "https://provider.invalid/", headers: [], body: .None, use_session: false }
+    assert transport_error_is(loopback, policy, .None, .UnapprovedHost)
+    assert transport_error_is(provider, policy, .None, .UnapprovedHost)
+    assert !humbleblood.config.DEFAULT_CONFIG.contains("allow_loopback_http")
     assert policy.min_interval_ns == 10000000000u64
     assert request_wait_ns(Option.None, 100u64, 1000u64) == 0u64
     assert request_wait_ns(Option.Some(100u64), 900u64, 1000u64) == 200u64
@@ -115,6 +120,12 @@ test "curl argv contains policy only and loopback session travels via stdin conf
         let cmd: std.sys.Command = curl_command(policy)?
         assert cmd.args[0] == "-q"
         for arg in cmd.args { assert !arg.contains("synthetic-secret") }
+        for arg in cmd.args {
+            assert arg != "-k" && arg != "--insecure"
+            assert arg != "-L" && arg != "--location"
+            assert arg != "-v" && arg != "--verbose"
+            assert arg != "-x" && arg != "--proxy"
+        }
         let cookie_input: Vec<u8> = std.bytes.of_str("ory_session_test=synthetic-secret")
         let cookie: SessionCookie = parse_session_cookie(cookie_input.view_of())?
         let python: str = if std.os.windows() { "python" } else { "python3" }

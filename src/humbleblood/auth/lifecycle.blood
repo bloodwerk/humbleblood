@@ -21,3 +21,11 @@ pub fn logout(storage: str, base: str) -> Status needs { std.os.Libc, std.sys.Fs
     delete_file(base)?
     status(storage, base)?
 }
+
+pub fn test_live_auth(live_enabled: bool, storage: str, base: str) needs { std.os.Libc, std.sys.Fs } fails { humbleblood.ProviderGateError, StoreError } {
+    humbleblood.require_live(live_enabled)?
+    if storage != "file" { fail StoreError.BackendUnavailable }
+    let cookie: humbleblood.SessionCookie = load_file(base)?
+    defer humbleblood.clear_session_cookie(move cookie)
+    fail humbleblood.ProviderGateError.AdapterUnavailable
+}

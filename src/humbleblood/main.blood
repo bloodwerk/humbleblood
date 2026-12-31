@@ -19,8 +19,8 @@ priv enum Fault {
     InvalidExportFormat,
     InvalidBackupFilter,
     LiveOperationDisabled,
-    AuthTestBlocked,
     UnsupportedImportFormat,
+    UnknownAsset,
 }
 
 
@@ -171,6 +171,18 @@ priv fn print_library(json: bool, state: Inventory) -> u8 needs { std.sys.Stdio 
     0u8
 }
 
+priv fn print_search(json: bool, output: SearchOutput) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(render_search(output, json))?
+    if json { std.sys.Stdio.write_out("\n")? }
+    0u8
+}
+
+priv fn print_doctor(json: bool, output: DoctorOutput) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(render_doctor(output, json))?
+    if json { std.sys.Stdio.write_out("\n")? }
+    if output.curl_available && output.md5sum_available { 0u8 } else { 1u8 }
+}
+
 priv fn print_export(format: str, state: Inventory) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, Fault } {
     let output: str = if format == "json" {
         render_inventory_json(state)
@@ -197,7 +209,7 @@ priv fn print_backup(json: bool, report: BackupDryRun) -> u8 needs { std.sys.Std
     0u8
 }
 
-fn execute(cli: humbleblood.cli.Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, std.NotFound, std.json.Bad, std.Malformed, toml.Error, humbleblood.config.Error, StateError, Fault, humbleblood.auth.StoreError, humbleblood.SessionError } {
+fn execute(cli: humbleblood.cli.Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, std.NotFound, std.json.Bad, std.Malformed, toml.Error, humbleblood.config.Error, StateError, Fault, humbleblood.auth.StoreError, humbleblood.SessionError, humbleblood.ProviderGateError } {
     let home: str = match std.sys.Env.var("HOME") {
         .Some(path) if !path.is_empty() => path,
         _ => fail Fault.HomeUnavailable,
@@ -222,15 +234,28 @@ fn execute(cli: humbleblood.cli.Cli) -> u8 needs { std.os.Libc, std.sys.Env, std
         .Status => print_status(cli.global.json, status_output(load_inventory(archive)?))?,
         .Import { path } => print_import(cli.global.json, import_file(archive, path)?)?,
         .Verify => print_verify(cli.global.json, verify_archive(archive)?)?,
-        .Library { command: .List } => print_library(cli.global.json, load_inventory(archive)?)?,
+        .Library { command } => {
+            match command {
+                .List => print_library(cli.global.json, load_inventory(archive)?)?,
+                .Search { query } => print_search(cli.global.json, search_assets(load_inventory(archive)?, query))?,
+                .Sync => { humbleblood.require_live(settings.live_enabled)?; fail humbleblood.ProviderGateError.AdapterUnavailable },
+            }
+        },
+        .Doctor => print_doctor(cli.global.json, doctor_report(settings.storage))?,
+        .Download { id } => {
+            let state: Inventory = load_inventory(archive)?
+            let .Some(_target) = find_asset_metadata(state, id) else { fail Fault.UnknownAsset }
+            humbleblood.require_live(settings.live_enabled)?
+            fail humbleblood.ProviderGateError.AdapterUnavailable
+        },
         .Export { format } => print_export(format, load_inventory(archive)?)?,
         .Backup { dry_run, formats } => {
-            if !dry_run { fail Fault.LiveOperationDisabled }
+            if !dry_run { humbleblood.require_live(settings.live_enabled)?; fail Fault.LiveOperationDisabled }
             let filters: Vec<str> = if formats is .Some(raw) { parse_backup_formats(Option.Some(raw.clone()))? } else { settings.formats }
             print_backup(cli.global.json, backup_dry_run(archive, load_inventory(archive)?, filters))?
         },
         .Auth { command } => {
-            if command is .Test { fail Fault.AuthTestBlocked }
+            if command is .Test { humbleblood.auth.test_live_auth(settings.live_enabled, settings.storage, credential_base)?; fail humbleblood.ProviderGateError.AdapterUnavailable }
             let base: str = credential_base
             let result: humbleblood.auth.Status = if command is .Login {
                 humbleblood.auth.login(settings.storage, base)?
@@ -267,9 +292,13 @@ pub fn main() -> u8 {
             Fault.ArchiveNotDirectory => { std.sys.Stdio.eprintln("humbleblood: archive path is not a directory"); 1u8 },
             Fault.InvalidExportFormat => { std.sys.Stdio.eprintln("humbleblood: export format must be json or csv"); 2u8 },
             Fault.UnsupportedImportFormat => { std.sys.Stdio.eprintln("humbleblood: import expects an EPUB, PDF, or CBZ file"); 2u8 },
+            Fault.UnknownAsset => { std.sys.Stdio.eprintln("humbleblood: no local asset matches that id"); 2u8 },
             Fault.InvalidBackupFilter => { std.sys.Stdio.eprintln("humbleblood: backup format must be epub, pdf, or cbz"); 2u8 },
             Fault.LiveOperationDisabled => { std.sys.Stdio.eprintln("humbleblood: live backup is disabled; pass --dry-run for offline planning"); 4u8 },
-            Fault.AuthTestBlocked => { std.sys.Stdio.eprintln("humbleblood: auth test remains blocked pending separate owner authorization and verified provider access"); 4u8 },
+            humbleblood.ProviderGateError.LiveDisabled => { std.sys.Stdio.eprintln("humbleblood: live access is disabled; no network request was made"); 4u8 },
+            humbleblood.ProviderGateError.OwnerAuthorizationMissing => { std.sys.Stdio.eprintln("humbleblood: separate owner authorization is missing; no network request was made"); 4u8 },
+            humbleblood.ProviderGateError.ProviderAccessUnverified => { std.sys.Stdio.eprintln("humbleblood: provider access is unverified; no network request was made"); 4u8 },
+            humbleblood.ProviderGateError.AdapterUnavailable => { std.sys.Stdio.eprintln("humbleblood: provider adapter is unavailable; no network request was made"); 4u8 },
             humbleblood.auth.StoreError.Missing => { std.sys.Stdio.eprintln("humbleblood: no stored credential; run auth login first"); 3u8 },
             humbleblood.auth.StoreError.Invalid => { std.sys.Stdio.eprintln("humbleblood: stored credential is invalid; replace it with auth update"); 2u8 },
             humbleblood.auth.StoreError.UnsafePermissions => { std.sys.Stdio.eprintln("humbleblood: credential store permissions are unsafe; refusing access"); 1u8 },

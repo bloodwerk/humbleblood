@@ -118,3 +118,46 @@ test "same-named imports with different content remain separate and unassociated
         assert state.local_artifacts[1].asset_id is .None
     }
 }
+
+test "cached metadata search matches title, id, and filename case-insensitively" {
+    provide { std.sys.Host } {
+        let assets: Vec<AssetRevision> = Vec.new<AssetRevision>()
+        assets.push(AssetRevision { asset_id: "book-1", revision: 1u64, relative_path: "books/First-Book/book-1.epub", sha256: .None, title: "First Book", purchase_title: "Bundle One", filename: "firstbook.epub" })
+        assets.push(AssetRevision { asset_id: "book-2", revision: 1u64, relative_path: "books/Second-Book/book-2.pdf", sha256: .None, title: "Second Book", purchase_title: "Bundle Two", filename: "secondbook.pdf" })
+        let state: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: 1u64, last_scan_at: .None, assets, local_artifacts: Vec.new<LocalArtifact>() }
+        assert search_assets(state, "first").matches.len() == 1u64
+        assert search_assets(state, "FIRST").matches[0].asset_id == "book-1"
+        assert search_assets(state, "book-2").matches.len() == 1u64
+        assert search_assets(state, "secondbook.pdf").matches.len() == 1u64
+        assert search_assets(state, "zzz").matches.is_empty()
+        let text: str = render_search(search_assets(state, "first"), false)
+        assert text.contains("book-1")
+        assert !text.contains("book-2")
+    }
+}
+
+test "doctor reports runtime dependency and credential backend availability offline" {
+    provide { std.sys.Host } {
+        let file: DoctorOutput = doctor_report("file")?
+        assert file.credential_backend == "file"
+        assert file.credential_backend_available
+        let keyring: DoctorOutput = doctor_report("keyring")?
+        assert keyring.credential_backend == "keyring"
+        assert !keyring.credential_backend_available
+        let text: str = render_doctor(file, false)
+        assert text.contains("curl:")
+        assert text.contains("md5sum:")
+        assert text.contains("credential backend: file (available)")
+    }
+}
+
+test "exact asset selection returns a known asset and rejects unknown ids" {
+    provide { std.sys.Host } {
+        let assets: Vec<AssetRevision> = Vec.new<AssetRevision>()
+        assets.push(AssetRevision { asset_id: "book-1", revision: 1u64, relative_path: "books/First-Book/book-1.epub", sha256: .None, title: "First Book" })
+        let state: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: 1u64, last_scan_at: .None, assets, local_artifacts: Vec.new<LocalArtifact>() }
+        assert find_asset_metadata(state, "book-1") is .Some
+        assert find_asset_metadata(state, "book") is .None
+        assert find_asset_metadata(state, "unknown") is .None
+    }
+}

@@ -29,10 +29,12 @@ priv struct MockRecord {
     next_action: Option<str>,
 }
 
-priv struct MockProvider {
+priv struct Provider {
     policy: TransportPolicy,
     routes: Vec<MockRoute>,
     records: Vec<MockRecord>,
+    real: CurlTransport,
+    is_real: bool,
 }
 
 priv struct ScanReport {
@@ -67,8 +69,12 @@ priv struct BackupReport {
     integrity_failures: u64,
 }
 
-priv fn mock_provider(move policy: TransportPolicy, move routes: Vec<MockRoute>) -> MockProvider {
-    MockProvider { policy, routes, records: Vec.new<MockRecord>() }
+priv fn mock_provider(move policy: TransportPolicy, move routes: Vec<MockRoute>) -> Provider {
+    Provider { policy, routes, records: Vec.new<MockRecord>(), real: new_curl_transport(default_transport_policy()), is_real: false }
+}
+
+priv fn real_provider(move policy: TransportPolicy) -> Provider {
+    Provider { policy: default_transport_policy(), routes: Vec.new<MockRoute>(), records: Vec.new<MockRecord>(), real: new_curl_transport(policy), is_real: true }
 }
 
 priv fn mock_next_action(headers: Vec<HttpHeader>) -> Option<str> {
@@ -78,17 +84,20 @@ priv fn mock_next_action(headers: Vec<HttpHeader>) -> Option<str> {
     .None
 }
 
-priv fn mock_send(mut provider: MockProvider, request: view HttpRequest, session: Option<view SessionCookie>) -> HttpResponse fails { DiscoveryError, TransportError } {
-    validate_request(request, provider.policy, session)?
+priv fn provider_send(mut provider: Provider, request: view HttpRequest, session: Option<view SessionCookie>) -> HttpResponse needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { DiscoveryError, TransportError, std.sys.IoError } {
     provider.records.push(MockRecord { method: request.method, url: request.url.clone(), use_session: request.use_session, next_action: mock_next_action(request.headers) })
-    for i in 0u64..provider.routes.len() {
-        if !provider.routes[i].used && provider.routes[i].method == request.method && provider.routes[i].url == request.url {
-            provider.routes[i].used = true
-            let response: HttpResponse = copy_response(provider.routes[i].response)
-            return response
+    if provider.is_real {
+        curl_send(mut provider.real, request, session)?
+    } else {
+        validate_request(request, provider.policy, session)?
+        for i in 0u64..provider.routes.len() {
+            if !provider.routes[i].used && provider.routes[i].method == request.method && provider.routes[i].url == request.url {
+                provider.routes[i].used = true
+                return copy_response(provider.routes[i].response)
+            }
         }
+        fail DiscoveryError.NoRoute
     }
-    fail DiscoveryError.NoRoute
 }
 
 priv fn scan_site_url(site_host: str, path: str) -> str {
@@ -145,9 +154,9 @@ priv fn scan_logged_out(body: str) -> bool {
     body.contains("\"logged_in\":false") || body.contains("\\\"logged_in\\\":false")
 }
 
-priv fn scan_library(mut provider: MockProvider, site_host: str, session: Option<view SessionCookie>) -> ScanReport fails { DiscoveryError, TransportError } {
+priv fn scan_library(mut provider: Provider, site_host: str, session: Option<view SessionCookie>) -> ScanReport needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { DiscoveryError, TransportError, std.sys.IoError } {
     let request: HttpRequest = HttpRequest { method: .Get, url: scan_site_url(site_host, "/home/library"), headers: Vec.new<HttpHeader>(), body: .None, use_session: true }
-    let response: HttpResponse = mock_send(mut provider, request, session)?
+    let response: HttpResponse = provider_send(mut provider, request, session)?
     if scan_denied(response) || scan_logged_out(response.body) { fail DiscoveryError.Denied }
     if response.status < 200u16 || response.status > 299u16 { fail DiscoveryError.LibraryUnavailable }
     let parsed: Result<Vec<Purchase>, ProtocolError> = try { parse_library_html(response.body)? }
@@ -159,7 +168,7 @@ priv fn scan_library(mut provider: MockProvider, site_host: str, session: Option
     let complete: bool = true
     for purchase in purchases {
         let page_request: HttpRequest = HttpRequest { method: .Get, url: scan_site_url(site_host, purchase.href), headers: Vec.new<HttpHeader>(), body: .None, use_session: true }
-        let page: HttpResponse = mock_send(mut provider, page_request, session)?
+        let page: HttpResponse = provider_send(mut provider, page_request, session)?
         if scan_denied(page) || scan_logged_out(page.body) { fail DiscoveryError.Denied }
         if page.status < 200u16 || page.status > 299u16 {
             complete = false
@@ -281,19 +290,19 @@ priv fn find_asset_metadata(state: Inventory, asset_id: str) -> Option<AssetMeta
     found
 }
 
-priv fn flow_fetch_scripts(mut provider: MockProvider, site_host: str, script_paths: Vec<str>) -> Vec<str> fails { DiscoveryError, TransportError } {
+priv fn flow_fetch_scripts(mut provider: Provider, site_host: str, script_paths: Vec<str>) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { DiscoveryError, TransportError, std.sys.IoError } {
     let bodies: Vec<str> = Vec.new<str>()
     for path in script_paths {
         if !scan_script_path_safe(path) { fail DiscoveryError.InvalidScriptPath }
         let request: HttpRequest = HttpRequest { method: .Get, url: scan_site_url(site_host, path), headers: Vec.new<HttpHeader>(), body: .None, use_session: false }
-        let response: HttpResponse = mock_send(mut provider, request, .None)?
+        let response: HttpResponse = provider_send(mut provider, request, .None)?
         if response.status < 200u16 || response.status > 299u16 { fail DiscoveryError.RequestFailed { status: response.status } }
         bodies.push(response.body.clone())
     }
     bodies
 }
 
-priv fn flow_sign_url(mut provider: MockProvider, site_host: str, session: Option<view SessionCookie>, mut signing: SigningState, meta: AssetMetadata, now: u64) -> str fails { DiscoveryError, SigningError, TransportError } {
+priv fn flow_sign_url(mut provider: Provider, site_host: str, session: Option<view SessionCookie>, mut signing: SigningState, meta: AssetMetadata, now: u64) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { DiscoveryError, SigningError, TransportError, std.sys.IoError } {
     let target: SignTarget = SignTarget { platform: meta.platform.clone(), download_key: meta.download_key.clone(), filename: meta.filename.clone() }
     let cached: Option<str> = signing_cache_url(signing.cache, meta.entitlement_id, target, now)?
     if cached is .Some(url) {
@@ -306,7 +315,7 @@ priv fn flow_sign_url(mut provider: MockProvider, site_host: str, session: Optio
         }
         let action_id: str = if signing.action_id is .Some(id) { id.clone() } else { fail SigningError.MissingAction }
         let request: HttpRequest = signing_request(SigningCall { site_host: site_host.clone(), purchase_id: meta.purchase_id.clone(), entitlement_id: meta.entitlement_id.clone(), action_id })?
-        let response: HttpResponse = mock_send(mut provider, request, session)?
+        let response: HttpResponse = provider_send(mut provider, request, session)?
         if scan_denied(response) { fail DiscoveryError.Denied }
         let stale_action: bool = response.status == 404u16
         if !stale_action && (response.status < 200u16 || response.status > 299u16) { fail DiscoveryError.RequestFailed { status: response.status } }
@@ -329,9 +338,9 @@ priv fn flow_sign_url(mut provider: MockProvider, site_host: str, session: Optio
     }
 }
 
-priv fn flow_download(mut provider: MockProvider, archive: str, url: str, meta: AssetMetadata, relative_path: str) -> TransferOutcome needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.json.Bad, StateError, DiscoveryError, TransportError, TransferError } {
+priv fn flow_download(mut provider: Provider, archive: str, url: str, meta: AssetMetadata, relative_path: str) -> TransferOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, std.NotFound, std.json.Bad, StateError, DiscoveryError, TransportError, TransferError } {
     let request: HttpRequest = HttpRequest { method: .Get, url: url.clone(), headers: Vec.new<HttpHeader>(), body: .None, use_session: false }
-    let response: HttpResponse = mock_send(mut provider, request, .None)?
+    let response: HttpResponse = provider_send(mut provider, request, .None)?
     if scan_denied(response) { fail DiscoveryError.Denied }
     if response.status < 200u16 || response.status > 299u16 { fail DiscoveryError.RequestFailed { status: response.status } }
     let spec: TransferSpec = TransferSpec { asset_id: meta.asset_id.clone(), relative_path: relative_path.clone(), format: meta.format.clone(), expected_size: meta.size_bytes, publisher_md5: meta.publisher_md5.clone() }
@@ -346,7 +355,7 @@ priv fn flow_download(mut provider: MockProvider, archive: str, url: str, meta: 
     outcome
 }
 
-priv fn mocked_backup_run(mut provider: MockProvider, archive: str, site_host: str, session: Option<view SessionCookie>, move state: Inventory, formats: Vec<str>, now: u64) -> (Inventory, BackupReport) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.NotFound, std.Malformed, std.json.Bad, StateError, DiscoveryError, SigningError, TransportError, TransferError } {
+priv fn mocked_backup_run(mut provider: Provider, archive: str, site_host: str, session: Option<view SessionCookie>, move state: Inventory, formats: Vec<str>, now: u64) -> (Inventory, BackupReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, std.NotFound, std.Malformed, std.json.Bad, StateError, DiscoveryError, SigningError, TransportError, TransferError } {
     let scan: ScanReport = scan_library(mut provider, site_host, session)?
     let (applied, apply) = apply_scan(move state, scan, now)?
     if apply.changed { save_inventory(archive, applied)? }
@@ -358,16 +367,18 @@ priv fn mocked_backup_run(mut provider: MockProvider, archive: str, site_host: s
     let signing: SigningState = SigningState { action_id: .None, refreshed: false, cache: new_signing_cache(), script_paths: scan.script_paths.clone() }
     let downloaded: u64 = 0u64
     let integrity_failures: u64 = 0u64
-    for action in actions {
-        if action.action == .DownloadMissing || action.action == .ResumePartial {
-            let .Some(meta) = find_asset_metadata(applied, action.asset_id) else { fail StateError.InvalidState }
-            let url: str = flow_sign_url(mut provider, site_host, session, mut signing, meta, now)?
-            let outcome: TransferOutcome = flow_download(mut provider, archive, url, meta, action.relative_path)?
-            match outcome {
-                .Committed { .. } => downloaded += 1u64,
-                .AlreadyCommitted { .. } => (),
-                .IntegrityFailed => integrity_failures += 1u64,
-                _ => fail StateError.InvalidState,
+    if scan.complete {
+        for action in actions {
+            if action.action == .DownloadMissing || action.action == .ResumePartial {
+                let .Some(meta) = find_asset_metadata(applied, action.asset_id) else { fail StateError.InvalidState }
+                let url: str = flow_sign_url(mut provider, site_host, session, mut signing, meta, now)?
+                let outcome: TransferOutcome = flow_download(mut provider, archive, url, meta, action.relative_path)?
+                match outcome {
+                    .Committed { .. } => downloaded += 1u64,
+                    .AlreadyCommitted { .. } => (),
+                    .IntegrityFailed => integrity_failures += 1u64,
+                    _ => fail StateError.InvalidState,
+                }
             }
         }
     }

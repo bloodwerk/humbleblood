@@ -10,10 +10,17 @@ pub struct GlobalOpts {
     pub json: bool,
 }
 
-@derive(cli.Command, Copy)
+@derive(cli.Command)
 pub enum LibrarySubcommand {
     @cli.Command(help: "List locally available and imported books")
     List,
+    @cli.Command(help: "Discover and persist purchase metadata under the archive lock; gated, no downloads")
+    Sync,
+    @cli.Command(help: "Search cached metadata by title, id, or filename")
+    Search {
+        @cli.Command(positional: true, value_name: "QUERY", help: "Case-insensitive search text")
+        query: str,
+    },
 }
 @derive(cli.Command, Copy)
 pub enum AuthSubcommand {
@@ -58,6 +65,13 @@ pub enum Subcommand {
         dry_run: bool,
         @cli.Command(long: "format", value_name: "FORMATS", help: "Comma-separated format filter: epub, pdf, cbz")
         formats: Option<str>,
+    },
+    @cli.Command(help: "Check offline runtime dependencies, permissions, and credential backend")
+    Doctor,
+    @cli.Command(help: "Download one known asset by exact id; gated")
+    Download {
+        @cli.Command(positional: true, value_name: "ID", help: "Exact asset id")
+        id: str,
     },
 }
 

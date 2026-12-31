@@ -60,5 +60,9 @@ expect_code 0 --help
 expect_code 2 --config "$work/home/config.toml" --archive "$work/home/archive" export --format xml
 expect_code 2 --config "$work/home/config.toml" --archive "$work/home/archive" backup --dry-run --format exe
 expect_code 4 --config "$work/home/config.toml" --archive "$work/home/archive" backup
+expect_code 4 --config "$work/home/config.toml" --archive "$work/home/archive" library sync
+expect_code 0 --config "$work/home/config.toml" --archive "$work/home/archive" doctor
+expect_code 0 --config "$work/home/config.toml" --archive "$work/home/archive" library search smoke
+expect_code 2 --config "$work/home/config.toml" --archive "$work/home/archive" download unknown-id
 
 echo "compiler-free smoke passed"

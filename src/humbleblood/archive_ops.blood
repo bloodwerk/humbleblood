@@ -251,7 +251,15 @@ priv fn status_output(state: Inventory) -> StatusOutput {
 priv fn render_library_list(state: Inventory, json: bool) -> str {
     if json { return std.json.encode(state) }
     let output: str = ""
-    if state.assets.is_empty() && state.local_artifacts.is_empty() { return "Library is empty.\n" }
+    let scan_state: str = scan_state_name(state)
+    if scan_state == "never_scanned" {
+        output.push("Cached inventory: never scanned (stale; run library sync).\n")
+    } else if scan_state == "incomplete_scan" {
+        output.push("Cached inventory: incomplete scan (partial; run library sync).\n")
+    } else {
+        output.push("Cached inventory: complete scan.\n")
+    }
+    if state.assets.is_empty() && state.local_artifacts.is_empty() { output.push("Library is empty.\n"); return output }
     for asset in state.assets {
         output.push("asset_revision\t${asset.revision}\t${asset.relative_path}\t${asset.asset_id}\n")
     }
@@ -263,4 +271,78 @@ priv fn render_library_list(state: Inventory, json: bool) -> str {
 
 priv fn render_inventory_json(state: Inventory) -> str {
     std.json.encode(state)
+}
+
+@derive(std.Json)
+priv struct SearchMatch {
+    asset_id: str,
+    title: str,
+    relative_path: str,
+    revision: u64,
+}
+
+@derive(std.Json)
+priv struct SearchOutput {
+    query: str,
+    matches: Vec<SearchMatch>,
+}
+
+priv fn search_assets(state: Inventory, query: str) -> SearchOutput {
+    let q: str = std.text.ascii_lower_str(query)
+    let matches: Vec<SearchMatch> = Vec.new<SearchMatch>()
+    for asset in state.assets {
+        let hit: bool = std.text.ascii_lower_str(asset.title).contains(q) || std.text.ascii_lower_str(asset.purchase_title).contains(q) || std.text.ascii_lower_str(asset.asset_id).contains(q) || std.text.ascii_lower_str(asset.filename).contains(q)
+        if hit {
+            matches.push(SearchMatch { asset_id: asset.asset_id.clone(), title: asset.title.clone(), relative_path: asset.relative_path.clone(), revision: asset.revision })
+        }
+    }
+    SearchOutput { query: query.clone(), matches }
+}
+
+priv fn render_search(output: SearchOutput, json: bool) -> str {
+    if json { return std.json.encode(output) }
+    if output.matches.is_empty() { return "No matches.\n" }
+    let text: str = ""
+    for m in output.matches {
+        text.push("${m.asset_id}\t${m.title}\t${m.relative_path}\n")
+    }
+    text
+}
+
+@derive(std.Json)
+pub struct DoctorOutput {
+    curl_available: bool,
+    md5sum_available: bool,
+    credential_backend: str,
+    credential_backend_available: bool,
+}
+
+priv fn command_available(name: str) -> bool needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(path) = std.sys.Env.var("PATH") else { return false }
+    for dir in path.split(":") {
+        if dir.is_empty() { continue }
+        if std.sys.Fs.exists(std.path.join(dir, name))? { return true }
+    }
+    false
+}
+
+pub fn doctor_report(storage: str) -> DoctorOutput needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    DoctorOutput {
+        curl_available: command_available("curl")?,
+        md5sum_available: command_available("md5sum")?,
+        credential_backend: storage.clone(),
+        credential_backend_available: storage == "file" || storage == "session",
+    }
+}
+
+priv fn render_doctor(output: DoctorOutput, json: bool) -> str {
+    if json { return std.json.encode(output) }
+    let curl_state: str = if output.curl_available { "ok" } else { "missing" }
+    let md5_state: str = if output.md5sum_available { "ok" } else { "missing" }
+    let backend_state: str = if output.credential_backend_available { "available" } else { "unavailable" }
+    let text: str = ""
+    text.push("curl: ${curl_state}\n")
+    text.push("md5sum: ${md5_state}\n")
+    text.push("credential backend: ${output.credential_backend} (${backend_state})\n")
+    text
 }

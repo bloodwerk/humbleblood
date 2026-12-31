@@ -13,6 +13,9 @@ unshare -rn sh -c '
     command -v ip >/dev/null && ip link set lo up
     blood check
     blood lint
-    blood test --all-reaching
+    # The root-mapped user namespace cannot represent real-root ownership of path
+    # components such as / and /home, so the credential file-ownership tests are
+    # excluded here and run in the standard suite where ownership is meaningful.
+    blood test --all-reaching --skip-tag userns
 '
 echo "network-escape gate passed (loopback only)"

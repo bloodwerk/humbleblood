@@ -12,9 +12,10 @@ own service.
 ## Credentials and ephemeral secrets
 
 - Session cookies are accepted only through protected input (hidden TTY prompt or a
-  bounded stdin read), validated by name and value, held in a zeroized buffer, and
-  never stored in the config, inventory, journal, sidecars, logs, or exports. They are
-  not accepted via argv or environment variables.
+  bounded stdin read), validated by name and value, and held in a zeroized buffer.
+  They are not accepted via argv or environment variables. When the user explicitly
+  selects the file backend, the cookie is persisted as plaintext in a protected file,
+  never in config, inventory, journal, sidecars, logs, or exports.
 - curl receives URL, headers, and cookie through its stdin configuration, never argv,
   so the cookie cannot appear in process listings or shell history. Curl stderr and raw
   headers stay in process memory and are never echoed.
@@ -25,13 +26,14 @@ own service.
 
 ## Network policy
 
-HTTPS is allowed only for explicitly configured hosts; userinfo, fragments, and
-non-default ports are rejected. Plain HTTP is allowed only for `127.0.0.1` with an
-explicit port under an opt-in loopback policy used by tests. Session cookies can only
-be sent to the pinned session host, never to a CDN host. Denials (401, 403, login
-redirects, logged-out markers) are terminal. CI runs the whole suite inside a network
-namespace with loopback only (`scripts/netns-test.sh`), so an accidental external
-request fails the build.
+HTTPS is allowed only for explicitly configured hosts, and the current production
+policy has no allowed hosts. Userinfo, fragments, and non-default ports are rejected.
+Plain HTTP is accepted only for `127.0.0.1` under a test-only policy that cannot be
+selected through CLI or config. A session cookie requires an exact matching session
+host and is never sent to a different CDN host. Denials (401, 403, login redirects,
+logged-out markers) are terminal. The central live gate remains closed because owner
+authorization and provider access verification are absent. CI runs tests inside a
+loopback-only network namespace (`scripts/netns-test.sh`).
 
 ## Integrity
 

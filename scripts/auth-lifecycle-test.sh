@@ -56,13 +56,13 @@ chmod 600 "$expected"
 printf '%s\n' 'ory_session_test=synthetic-auth-lifecycle-canary' > "$input"
 chmod 600 "$input"
 
-out=$(XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth status)
+out=$(HOME="$tmp" XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth status)
 assert_no_canary "$out"
 [[ "$out" == *"Credential backend: file; stored: no."* ]]
 
 pty_input="$tmp/pty-input"
 mkfifo "$pty_input"
-script -q -e -c "XDG_CONFIG_HOME=\"$xdg\" $binary --config \"$config\" auth login" /dev/null < "$pty_input" >"$output" 2>&1 &
+script -q -e -c "HOME=\"$tmp\" XDG_CONFIG_HOME=\"$xdg\" $binary --config \"$config\" auth login" /dev/null < "$pty_input" >"$output" 2>&1 &
 pty_pid=$!
 exec 3>"$pty_input"
 tries=0
@@ -88,33 +88,33 @@ file_mode=$(stat -c '%a' "$credential")
 [[ "$file_mode" == 600 ]] || { echo "unexpected credential mode: $file_mode" >&2; exit 1; }
 cmp -s "$credential" "$expected"
 
-out=$(XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" --json auth status)
+out=$(HOME="$tmp" XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" --json auth status)
 assert_no_canary "$out"
 [[ "$out" == *'"backend":"file"'* && "$out" == *'"present":true'* ]]
 
 printf '%s' 'ory_session_test=synthetic-auth-update-canary' > "$expected"
 printf '%s\n' 'ory_session_test=synthetic-auth-update-canary' > "$input"
-out=$(XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth update < "$input")
+out=$(HOME="$tmp" XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth update < "$input")
 assert_no_canary "$out"
 cmp -s "$credential" "$expected"
 
 printf '%s\n%s\n' 'ory_session_test=invalid-multiline' 'second=value' > "$input"
 set +e
-XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth update < "$input" >"$output" 2>"$error"
+HOME="$tmp" XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth update < "$input" >"$output" 2>"$error"
 status=$?
 set -e
 [[ $status == 2 ]]
 assert_no_canary "$(cat "$output" "$error")"
 cmp -s "$credential" "$expected"
 
-out=$(XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth logout)
+out=$(HOME="$tmp" XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth logout)
 assert_no_canary "$out"
 [[ ! -e "$credential" ]]
-XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth logout >/dev/null
+HOME="$tmp" XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth logout >/dev/null
 
 write_config keyring false
 set +e
-XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth login </dev/null >"$output" 2>"$error"
+HOME="$tmp" XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth login </dev/null >"$output" 2>"$error"
 status=$?
 set -e
 [[ $status == 1 ]]
@@ -122,16 +122,16 @@ grep -q 'credential backend unavailable' "$error"
 assert_no_canary "$(cat "$output" "$error")"
 
 write_config session false
-out=$(XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth status)
+out=$(HOME="$tmp" XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth status)
 [[ "$out" == *"Credential backend: session; stored: no."* ]]
 
-write_config file true
+write_config file false
 set +e
-XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth test >"$output" 2>"$error"
+HOME="$tmp" XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth test >"$output" 2>"$error"
 status=$?
 set -e
 [[ $status == 4 ]]
-grep -q 'auth test remains blocked' "$error"
+grep -q 'no network request was made' "$error"
 assert_no_canary "$(cat "$output" "$error")"
 
 echo "auth lifecycle passed: offline file login/update/status/logout, invalid input preservation, unavailable keyring, session status, and blocked auth test"
