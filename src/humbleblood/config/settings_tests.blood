@@ -1,0 +1,35 @@
+namespace humbleblood.config
+
+test "settings parse conservative defaults and explicit values" {
+    let settings: Settings = parse("[archive]\npath = \"~/Books/HumbleBundle\"\nformats = [\"epub\", \"pdf\"]\n[auth]\nstorage = \"file\"\nallow_file_fallback = true\n[network]\nlive_enabled = true\nrequest_interval_seconds = 10\ntimeout_seconds = 45\n[download]\nconcurrency = 1\nresume = false\nverify = true\n", "/default")?
+    assert settings.archive_path == "~/Books/HumbleBundle"
+    assert settings.formats.len() == 2u64
+    assert settings.storage == "file"
+    assert settings.allow_file_fallback
+    assert settings.live_enabled
+    assert settings.request_interval_seconds == 10
+    assert settings.timeout_seconds == 45
+    assert settings.concurrency == 1
+    assert !settings.resume && settings.verify
+}
+
+test "missing settings receive conservative defaults" {
+    let settings: Settings = parse("", "/default")?
+    assert settings.archive_path == "/default"
+    assert settings.formats.len() == 3u64
+    assert settings.storage == "keyring"
+    assert !settings.allow_file_fallback
+    assert !settings.live_enabled
+    assert settings.request_interval_seconds == 10
+    assert settings.timeout_seconds == 60
+    assert settings.concurrency == 1
+    assert settings.resume && settings.verify
+}
+
+test "invalid settings fail closed" {
+    let bad_format: bool = try { let _ = parse("[archive]\nformats = [\"mobi\"]\n", "/default")?; false } catch { Error.InvalidFormat => true, Error.InvalidValue => false, Error.InvalidType => false, Error.UnknownStorage => false, Error.ConcurrencyMustBeOne => false, Error.VerificationMustBeEnabled => false, toml.Error { .. } => false }
+    let bad_interval: bool = try { let _ = parse("[network]\nrequest_interval_seconds = 1\n", "/default")?; false } catch { Error.InvalidValue => true, Error.InvalidType => false, Error.InvalidFormat => false, Error.UnknownStorage => false, Error.ConcurrencyMustBeOne => false, Error.VerificationMustBeEnabled => false, toml.Error { .. } => false }
+    let bad_concurrency: bool = try { let _ = parse("[download]\nconcurrency = 2\n", "/default")?; false } catch { Error.ConcurrencyMustBeOne => true, Error.InvalidValue => false, Error.InvalidType => false, Error.InvalidFormat => false, Error.UnknownStorage => false, Error.VerificationMustBeEnabled => false, toml.Error { .. } => false }
+    let no_verify: bool = try { let _ = parse("[download]\nverify = false\n", "/default")?; false } catch { Error.VerificationMustBeEnabled => true, Error.InvalidValue => false, Error.InvalidType => false, Error.InvalidFormat => false, Error.UnknownStorage => false, Error.ConcurrencyMustBeOne => false, toml.Error { .. } => false }
+    assert bad_format && bad_interval && bad_concurrency && no_verify
+}

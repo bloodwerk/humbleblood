@@ -1,0 +1,119 @@
+namespace humbleblood.config
+
+pub const DEFAULT_CONFIG: str = "[archive]\npath = \"~/Books/HumbleBundle\"\nformats = [\"pdf\", \"epub\", \"cbz\"]\n\n[auth]\nstorage = \"keyring\"\nallow_file_fallback = false\n\n[network]\nlive_enabled = false\nrequest_interval_seconds = 10\ntimeout_seconds = 60\n\n[download]\nconcurrency = 1\nresume = true\nverify = true\n"
+
+@derive(std.Eq, Copy)
+pub enum Error {
+    InvalidType,
+    InvalidValue,
+    InvalidFormat,
+    UnknownStorage,
+    ConcurrencyMustBeOne,
+    VerificationMustBeEnabled,
+}
+
+pub struct Settings {
+    pub archive_path: str,
+    pub formats: Vec<str>,
+    pub storage: str,
+    pub allow_file_fallback: bool,
+    pub live_enabled: bool,
+    pub request_interval_seconds: i64,
+    pub timeout_seconds: i64,
+    pub concurrency: i64,
+    pub resume: bool,
+    pub verify: bool,
+}
+
+fn field(doc: toml.Value, section_name: str, key: str) -> Option<toml.Value> fails { Error } {
+    let .Some(section) = doc.get(section_name) else { return Option.None }
+    let .Table { .. } = section else { fail Error.InvalidType }
+    section.get(key)
+}
+
+fn string_field(doc: toml.Value, section: str, key: str, fallback: str) -> str fails { Error } {
+    let .Some(value) = field(doc, section, key)? else { return fallback.clone() }
+    let .Str { v } = value else { fail Error.InvalidType }
+    v
+}
+
+fn bool_field(doc: toml.Value, section: str, key: str, fallback: bool) -> bool fails { Error } {
+    let .Some(value) = field(doc, section, key)? else { return fallback }
+    let .Bool { v } = value else { fail Error.InvalidType }
+    v
+}
+
+fn integer_field(doc: toml.Value, section: str, key: str, fallback: i64) -> i64 fails { Error } {
+    let .Some(value) = field(doc, section, key)? else { return fallback }
+    let .Int { v } = value else { fail Error.InvalidType }
+    v
+}
+
+fn default_formats() -> Vec<str> {
+    let formats: Vec<str> = []
+    formats.push("pdf")
+    formats.push("epub")
+    formats.push("cbz")
+    formats
+}
+
+fn formats_field(doc: toml.Value) -> Vec<str> fails { Error } {
+    let .Some(value) = field(doc, "archive", "formats")? else { return default_formats() }
+    let .Array { items } = value else { fail Error.InvalidType }
+    if items.is_empty() { fail Error.InvalidValue }
+    let formats: Vec<str> = []
+    for item in items {
+        let .Str { v } = item else { fail Error.InvalidType }
+        if v != "epub" && v != "pdf" && v != "cbz" { fail Error.InvalidFormat }
+        formats.push(v.clone())
+    }
+    formats
+}
+
+pub fn defaults(move archive_path: str) -> Settings {
+    Settings {
+        archive_path,
+        formats: default_formats(),
+        storage: "keyring",
+        allow_file_fallback: false,
+        live_enabled: false,
+        request_interval_seconds: 10,
+        timeout_seconds: 60,
+        concurrency: 1,
+        resume: true,
+        verify: true,
+    }
+}
+
+pub fn parse(text: str, fallback_archive: str) -> Settings fails { toml.Error, Error } {
+    let doc: toml.Value = toml.parse(text)?
+    let archive_path: str = string_field(doc, "archive", "path", fallback_archive)?
+    if archive_path.is_empty() { fail Error.InvalidValue }
+    let storage: str = string_field(doc, "auth", "storage", "keyring")?
+    if storage != "keyring" && storage != "file" && storage != "session" { fail Error.UnknownStorage }
+    let request_interval_seconds: i64 = integer_field(doc, "network", "request_interval_seconds", 10)?
+    let timeout_seconds: i64 = integer_field(doc, "network", "timeout_seconds", 60)?
+    let concurrency: i64 = integer_field(doc, "download", "concurrency", 1)?
+    let verify: bool = bool_field(doc, "download", "verify", true)?
+    if request_interval_seconds < 10 || timeout_seconds < 1 { fail Error.InvalidValue }
+    if concurrency != 1 { fail Error.ConcurrencyMustBeOne }
+    if !verify { fail Error.VerificationMustBeEnabled }
+    Settings {
+        archive_path,
+        formats: formats_field(doc)?,
+        storage,
+        allow_file_fallback: bool_field(doc, "auth", "allow_file_fallback", false)?,
+        live_enabled: bool_field(doc, "network", "live_enabled", false)?,
+        request_interval_seconds,
+        timeout_seconds,
+        concurrency,
+        resume: bool_field(doc, "download", "resume", true)?,
+        verify,
+    }
+}
+
+pub fn load(path: str, fallback_archive: str) -> Settings needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, toml.Error, Error } {
+    if !std.sys.Fs.exists(path)? { return defaults(fallback_archive.clone()) }
+    let text: str = std.sys.Fs.read_text(path)?
+    parse(text, fallback_archive)?
+}

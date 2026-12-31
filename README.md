@@ -44,7 +44,7 @@ humbleblood export --format json|csv      # portable sanitized inventory
 humbleblood backup --dry-run [--format]   # deterministic offline plan
 ```
 
-Configuration lives in `config.toml` (`archive.path`, `network.live_enabled=false`).
+Configuration precedence is `--config`, `HUMBLEBLOOD_CONFIG`, then `${XDG_CONFIG_HOME:-$HOME/.config}/humbleblood/config.toml`. Archive precedence is `--archive`, `HUMBLEBLOOD_ARCHIVE`, then `archive.path`. See [config.example.toml](config.example.toml) for supported settings. `init` never overwrites an existing config. `network.live_enabled` is not owner authorization.
 Exit codes: 0 success, 1 operational failure, 2 invalid input, 3 authentication
 required, 4 access denied or policy blocked, 5 partial completion, 6 integrity
 failure, 130 interrupted.

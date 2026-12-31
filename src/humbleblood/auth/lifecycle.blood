@@ -1,0 +1,23 @@
+namespace humbleblood.auth
+
+pub fn login(storage: str, base: str) -> Status needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { StoreError, humbleblood.SessionError, std.sys.IoError } {
+    if storage != "file" { fail StoreError.BackendUnavailable }
+    let cookie: humbleblood.SessionCookie = humbleblood.read_session_cookie()?
+    save_file(base, move cookie)?
+    Status { backend: "file", present: true }
+}
+
+pub fn update(storage: str, base: str) -> Status needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { StoreError, humbleblood.SessionError, std.sys.IoError } {
+    if storage != "file" { fail StoreError.BackendUnavailable }
+    if !status(storage, base)?.present { fail StoreError.Missing }
+    let cookie: humbleblood.SessionCookie = humbleblood.read_session_cookie()?
+    save_file(base, move cookie)?
+    Status { backend: "file", present: true }
+}
+
+pub fn logout(storage: str, base: str) -> Status needs { std.os.Libc, std.sys.Fs } fails { StoreError } {
+    if storage == "session" { return Status { backend: "session", present: false } }
+    if storage != "file" { fail StoreError.BackendUnavailable }
+    delete_file(base)?
+    status(storage, base)?
+}

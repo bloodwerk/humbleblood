@@ -1,0 +1,17 @@
+[archive]
+path = "~/Books/HumbleBundle"
+formats = ["pdf", "epub", "cbz"]
+
+[auth]
+storage = "keyring"
+allow_file_fallback = false
+
+[network]
+live_enabled = false
+request_interval_seconds = 10
+timeout_seconds = 60
+
+[download]
+concurrency = 1
+resume = true
+verify = true

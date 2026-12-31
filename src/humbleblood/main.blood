@@ -1,8 +1,15 @@
 namespace humbleblood
 
 const VERSION: str = "0.1.0"
-const DEFAULT_CONFIG: str = "[archive]\npath = \"~/Books/HumbleBundle\"\n\n[network]\nlive_enabled = false\n"
 
+
+@derive(std.Json)
+priv struct AuthActionOutput {
+    action: str,
+    backend: str,
+    present: bool,
+    authenticated: bool,
+}
 @derive(std.Eq, Copy)
 priv enum Fault {
     HomeUnavailable,
@@ -12,61 +19,11 @@ priv enum Fault {
     InvalidExportFormat,
     InvalidBackupFilter,
     LiveOperationDisabled,
+    AuthTestBlocked,
     UnsupportedImportFormat,
 }
 
 
-@derive(cli.Command)
-priv struct GlobalOpts {
-    @cli.Command(long: "config", last_wins: true, value_name: "PATH", help: "Config file path")
-    config: Option<str>,
-    @cli.Command(long: "archive", last_wins: true, value_name: "PATH", help: "Archive directory")
-    archive: Option<str>,
-    @cli.Command(long: "json", help: "Write machine-readable output")
-    json: bool,
-}
-
-@derive(cli.Command, Copy)
-priv enum LibrarySubcommand {
-    @cli.Command(help: "List locally available and imported books")
-    List,
-}
-
-@derive(cli.Command)
-priv enum Subcommand {
-    @cli.Command(help: "Create the config file and archive directory without overwriting existing files")
-    Init,
-    @cli.Command(help: "Show offline scan and local artifact state")
-    Status,
-    @cli.Command(help: "Copy an existing ebook into the archive without deleting its source")
-    Import {
-        @cli.Command(positional: true, value_name: "PATH", help: "Path to an EPUB, PDF, or CBZ file")
-        path: str,
-    },
-    @cli.Command(help: "Recheck local archive artifacts against their recorded SHA-256")
-    Verify,
-    @cli.Command(help: "List the offline library")
-    Library { command: LibrarySubcommand },
-    @cli.Command(help: "Export a portable sanitized inventory")
-    Export {
-        @cli.Command(long: "format", value_name: "FORMAT", default: "json", help: "Output format: json or csv")
-        format: str,
-    },
-    @cli.Command(help: "Plan from cached inventory without contacting Humble")
-    Backup {
-        @cli.Command(long: "dry-run", help: "Print a deterministic offline plan only")
-        dry_run: bool,
-        @cli.Command(long: "format", value_name: "FORMATS", help: "Comma-separated format filter: epub, pdf, cbz")
-        formats: Option<str>,
-    },
-}
-
-@derive(cli.Command)
-@cli.Command(name: "humbleblood", about: "Local-first archive for purchased ebooks")
-priv struct Cli {
-    global: GlobalOpts,
-    command: Subcommand,
-}
 
 fn expand_home(path: str, home: str) -> str {
     if path == "~" { return home.clone() }
@@ -98,40 +55,27 @@ fn config_path(home: str, xdg_config: Option<str>) -> str fails { Fault } {
     std.path.join(std.path.join(base, "humbleblood"), "config.toml")
 }
 
-fn invalid_config(msg: str) -> toml.Error {
-    toml.Error { line: 1u64, col: 1u64, offset: 0u64, msg: msg.clone() }
-}
-
-fn archive_path_from_text(text: str, fallback: str) -> str fails { toml.Error } {
-    let doc: toml.Value = toml.parse(text)?
-    let .Some(archive) = doc.get("archive") else { return fallback.clone() }
-    let .Table { .. } = archive else { fail invalid_config("archive must be a table") }
-    let .Some(path_value) = archive.get("path") else { return fallback.clone() }
-    let .Str { v } = path_value else { fail invalid_config("archive.path must be a string") }
-    if v.is_empty() { fail invalid_config("archive.path must not be empty") }
-    v
-}
-
-fn configured_archive_path(path: str, fallback: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, toml.Error } {
-    if !std.sys.Fs.exists(path)? { return fallback.clone() }
-    let text: str = try { std.sys.Fs.read_text(path)? } catch {
-        std.Malformed { .. } => fail invalid_config("config is not valid UTF-8"),
-        _ => ?,
-    }
-    archive_path_from_text(text, fallback)?
-}
 
 fn parent_dir(path: str) -> str fails { std.NotFound } {
     std.path.parent(path)?
 }
 
 fn create_default_config(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
-    if std.sys.Fs.exists(path)? { return false }
     std.sys.Fs.make_dir_all(parent_dir(path)?)?
-    let fd: std.os.Fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 0o600u32)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, std.bytes.of_str(DEFAULT_CONFIG).view_of())?
-    true
+    std.sys.Fs.with_lock("${path}.init.lock", .Exclusive, || {
+        if std.sys.Fs.exists(path)? { return false }
+        let staged: std.sys.AtomicFile = std.sys.AtomicFile.create(path, 0o600u32)?
+        let write_error: Option<std.sys.IoError> = try {
+            std.sys.AtomicFile.write_all(staged, std.bytes.of_str(humbleblood.config.DEFAULT_CONFIG).view_of())?
+            Option.None
+        } catch { error => Option.Some(error) }
+        if write_error is .Some(error) {
+            std.sys.AtomicFile.abort(move staged)
+            fail error
+        }
+        std.sys.AtomicFile.commit(move staged)?
+        true
+    })?
 }
 
 fn ensure_archive_dir(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound, Fault } {
@@ -169,6 +113,32 @@ priv fn print_status(json: bool, output: StatusOutput) -> u8 needs { std.sys.Std
         std.sys.Stdio.write_out("Scan state: ${output.scan_state}.\n")?
         std.sys.Stdio.write_out("Asset revisions: ${output.asset_revisions}.\n")?
         std.sys.Stdio.write_out("Local artifacts: ${output.local_artifacts}, changed: ${output.changed}, missing: ${output.missing}.\n")?
+    }
+    0u8
+}
+
+priv fn print_auth_status(json: bool, result: humbleblood.auth.Status) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out(std.json.encode(result))?
+        std.sys.Stdio.write_out("\n")?
+    } else {
+        let stored: str = if result.present { "yes" } else { "no" }
+        std.sys.Stdio.write_out("Credential backend: ${result.backend}; stored: ${stored}.\n")?
+    }
+    0u8
+}
+
+priv fn print_auth_action(json: bool, action: str, result: humbleblood.auth.Status) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let output: AuthActionOutput = AuthActionOutput { action: action.clone(), backend: result.backend.clone(), present: result.present, authenticated: false }
+    if json {
+        std.sys.Stdio.write_out(std.json.encode(output))?
+        std.sys.Stdio.write_out("\n")?
+    } else if action == "stored" {
+        std.sys.Stdio.write_out("Credential stored locally. This does not authenticate or contact Humble.\n")?
+    } else if action == "updated" {
+        std.sys.Stdio.write_out("Local credential updated. This does not authenticate or contact Humble.\n")?
+    } else {
+        std.sys.Stdio.write_out("Local credential removed. Provider-side access was not changed.\n")?
     }
     0u8
 }
@@ -227,23 +197,26 @@ priv fn print_backup(json: bool, report: BackupDryRun) -> u8 needs { std.sys.Std
     0u8
 }
 
-fn execute(cli: Cli) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.NotFound, std.json.Bad, std.Malformed, toml.Error, StateError, Fault } {
+fn execute(cli: humbleblood.cli.Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, std.NotFound, std.json.Bad, std.Malformed, toml.Error, humbleblood.config.Error, StateError, Fault, humbleblood.auth.StoreError, humbleblood.SessionError } {
     let home: str = match std.sys.Env.var("HOME") {
         .Some(path) if !path.is_empty() => path,
         _ => fail Fault.HomeUnavailable,
     }
     let default_archive: str = std.path.join(std.path.join(home, "Books"), "HumbleBundle")
     let default_config: str = config_path(home, std.sys.Env.var("XDG_CONFIG_HOME"))?
+    let credential_base: str = parent_dir(default_config)?
     let config_file: str = selected_path(cli.global.config, std.sys.Env.var("HUMBLEBLOOD_CONFIG"), default_config, home)?
-    if cli.command is Subcommand.Init {
+    if cli.command is humbleblood.cli.Subcommand.Init {
         let config_created: bool = create_default_config(config_file)?
-        let configured: str = configured_archive_path(config_file, default_archive)?
+        let settings: humbleblood.config.Settings = humbleblood.config.load(config_file, default_archive)?
+        let configured: str = settings.archive_path
         let archive: str = selected_path(cli.global.archive, std.sys.Env.var("HUMBLEBLOOD_ARCHIVE"), configured, home)?
         let archive_created: bool = ensure_archive_dir(archive)?
         let state_created: bool = initialize_archive_state(archive)?
         return print_init(cli.global.json, config_created, archive_created || state_created)?
     }
-    let configured: str = configured_archive_path(config_file, default_archive)?
+    let settings: humbleblood.config.Settings = humbleblood.config.load(config_file, default_archive)?
+    let configured: str = settings.archive_path
     let archive: str = selected_path(cli.global.archive, std.sys.Env.var("HUMBLEBLOOD_ARCHIVE"), configured, home)?
     match cli.command {
         .Status => print_status(cli.global.json, status_output(load_inventory(archive)?))?,
@@ -253,17 +226,37 @@ fn execute(cli: Cli) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fail
         .Export { format } => print_export(format, load_inventory(archive)?)?,
         .Backup { dry_run, formats } => {
             if !dry_run { fail Fault.LiveOperationDisabled }
-            let filters: Vec<str> = parse_backup_formats(formats)?
+            let filters: Vec<str> = if formats is .Some(raw) { parse_backup_formats(Option.Some(raw.clone()))? } else { settings.formats }
             print_backup(cli.global.json, backup_dry_run(archive, load_inventory(archive)?, filters))?
+        },
+        .Auth { command } => {
+            if command is .Test { fail Fault.AuthTestBlocked }
+            let base: str = credential_base
+            let result: humbleblood.auth.Status = if command is .Login {
+                humbleblood.auth.login(settings.storage, base)?
+            } else if command is .Update {
+                humbleblood.auth.update(settings.storage, base)?
+            } else if command is .Status {
+                humbleblood.auth.status(settings.storage, base)?
+            } else {
+                humbleblood.auth.logout(settings.storage, base)?
+            }
+            if command is .Status { print_auth_status(cli.global.json, result)? } else if command is .Login {
+                print_auth_action(cli.global.json, "stored", result)?
+            } else if command is .Update {
+                print_auth_action(cli.global.json, "updated", result)?
+            } else {
+                print_auth_action(cli.global.json, "logged_out", result)?
+            }
         },
         .Init => 0u8,
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        let parsed: Cli = try {
-            cli.try_parse_env_as<Cli>("humbleblood", VERSION)?
+    provide { std.os.Libc, std.sys.Host } {
+        let parsed: humbleblood.cli.Cli = try {
+            cli.try_parse_env_as<humbleblood.cli.Cli>("humbleblood", VERSION)?
         } catch { usage => return cli.report(move usage) }
         try {
             execute(parsed)?
@@ -276,8 +269,22 @@ pub fn main() -> u8 {
             Fault.UnsupportedImportFormat => { std.sys.Stdio.eprintln("humbleblood: import expects an EPUB, PDF, or CBZ file"); 2u8 },
             Fault.InvalidBackupFilter => { std.sys.Stdio.eprintln("humbleblood: backup format must be epub, pdf, or cbz"); 2u8 },
             Fault.LiveOperationDisabled => { std.sys.Stdio.eprintln("humbleblood: live backup is disabled; pass --dry-run for offline planning"); 4u8 },
+            Fault.AuthTestBlocked => { std.sys.Stdio.eprintln("humbleblood: auth test remains blocked pending separate owner authorization and verified provider access"); 4u8 },
+            humbleblood.auth.StoreError.Missing => { std.sys.Stdio.eprintln("humbleblood: no stored credential; run auth login first"); 3u8 },
+            humbleblood.auth.StoreError.Invalid => { std.sys.Stdio.eprintln("humbleblood: stored credential is invalid; replace it with auth update"); 2u8 },
+            humbleblood.auth.StoreError.UnsafePermissions => { std.sys.Stdio.eprintln("humbleblood: credential store permissions are unsafe; refusing access"); 1u8 },
+            humbleblood.auth.StoreError.BackendUnavailable => { std.sys.Stdio.eprintln("humbleblood: credential backend unavailable; set auth.storage = \"file\" to explicitly opt into plaintext file storage"); 1u8 },
+            humbleblood.auth.StoreError.IoFailure => { std.sys.Stdio.eprintln("humbleblood: credential store operation failed"); 1u8 },
+            humbleblood.SessionError.InvalidCookie => { std.sys.Stdio.eprintln("humbleblood: input is not a valid single session cookie"); 2u8 },
+            humbleblood.SessionError.InputTooLarge => { std.sys.Stdio.eprintln("humbleblood: session cookie input exceeds 4096 bytes"); 2u8 },
             std.NotFound => { std.sys.Stdio.eprintln("humbleblood: path has no parent directory"); 2u8 },
             toml.Error { line, col, msg, .. } => { std.sys.Stdio.eprintln("humbleblood: invalid config at $line:$col: $msg"); 2u8 },
+            humbleblood.config.Error.InvalidType => { std.sys.Stdio.eprintln("humbleblood: invalid config value type"); 2u8 },
+            humbleblood.config.Error.InvalidValue => { std.sys.Stdio.eprintln("humbleblood: invalid config value"); 2u8 },
+            humbleblood.config.Error.InvalidFormat => { std.sys.Stdio.eprintln("humbleblood: unsupported archive format"); 2u8 },
+            humbleblood.config.Error.UnknownStorage => { std.sys.Stdio.eprintln("humbleblood: unsupported credential storage"); 2u8 },
+            humbleblood.config.Error.ConcurrencyMustBeOne => { std.sys.Stdio.eprintln("humbleblood: download concurrency must be 1"); 2u8 },
+            humbleblood.config.Error.VerificationMustBeEnabled => { std.sys.Stdio.eprintln("humbleblood: download verification cannot be disabled"); 2u8 },
             StateError.InvalidState => { std.sys.Stdio.eprintln("humbleblood: invalid archive state"); 2u8 },
             StateError.UnsupportedSchema { version } => { std.sys.Stdio.eprintln("humbleblood: unsupported archive state schema $version"); 2u8 },
             StateError.UnsafeRelativePath => { std.sys.Stdio.eprintln("humbleblood: unsafe archive path in state"); 2u8 },

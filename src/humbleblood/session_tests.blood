@@ -17,6 +17,19 @@ test "session cookie input accepts a single validated cookie and clears its byte
     clear_session_cookie(move cookie)
 }
 
+test "stored session serialization round-trips the validated cookie" {
+    let input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    input.push_str("ory_session_test=synthetic-cookie-value")
+    defer input.zeroize()
+    let cookie: SessionCookie = parse_session_cookie(input.view_of())?
+    let encoded: std.bytes.Bytes = serialize_session_cookie(move cookie)
+    defer encoded.zeroize()
+    assert encoded.view_of() == input.view_of()
+    let restored: SessionCookie = parse_session_cookie(encoded.view_of())?
+    assert session_cookie_value_is(restored, "synthetic-cookie-value")
+    clear_session_cookie(move restored)
+}
+
 test "session cookie input rejects invalid names, values, controls, and multiple lines" {
     assert session_input_is_rejected("session_abc=token")
     assert session_input_is_rejected("ory_session_=token")

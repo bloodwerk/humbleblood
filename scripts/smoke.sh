@@ -8,8 +8,9 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 archive="${1:-${root}/dist/humbleblood-0.1.0-linux-x86_64.tar.gz}"
 [ -f "$archive" ] || { echo "archive not found: $archive" >&2; exit 2; }
 
+auth_home="$(mktemp -d "$HOME/.humbleblood-smoke-auth.XXXXXX")"
 work="$(mktemp -d)"
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf -- "$work" "$auth_home"' EXIT
 tar -xzf "$archive" -C "$work"
 pkg="$(find "$work" -maxdepth 1 -mindepth 1 -type d -name 'humbleblood-*' | head -n1)"
 [ -x "$pkg/humbleblood" ] || { echo "packaged binary missing" >&2; exit 1; }
@@ -34,6 +35,7 @@ run --config "$work/home/config.toml" --archive "$work/home/archive" init
 run --config "$work/home/config.toml" --archive "$work/home/archive" backup --dry-run
 run --config "$work/home/config.toml" --archive "$work/home/archive" status
 
+HOME="$auth_home" bash "$root/scripts/auth-lifecycle-test.sh" "$pkg/humbleblood"
 # Synthetic import, verification, and sanitized export round trip.
 printf 'PK\003\004compiler-free smoke epub payload' > "$work/home/smoke.epub"
 run --config "$work/home/config.toml" --archive "$work/home/archive" import "$work/home/smoke.epub"

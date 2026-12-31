@@ -1,0 +1,69 @@
+namespace humbleblood.cli
+
+@derive(cli.Command)
+pub struct GlobalOpts {
+    @cli.Command(long: "config", last_wins: true, value_name: "PATH", help: "Config file path")
+    pub config: Option<str>,
+    @cli.Command(long: "archive", last_wins: true, value_name: "PATH", help: "Archive directory")
+    pub archive: Option<str>,
+    @cli.Command(long: "json", help: "Write machine-readable output")
+    pub json: bool,
+}
+
+@derive(cli.Command, Copy)
+pub enum LibrarySubcommand {
+    @cli.Command(help: "List locally available and imported books")
+    List,
+}
+@derive(cli.Command, Copy)
+pub enum AuthSubcommand {
+    @cli.Command(help: "Store a locally supplied session cookie without contacting Humble")
+    Login,
+    @cli.Command(help: "Atomically replace the locally stored session cookie")
+    Update,
+    @cli.Command(help: "Show the configured credential backend and whether a credential is stored")
+    Status,
+    @cli.Command(help: "Delete the local credential without contacting Humble")
+    Logout,
+    @cli.Command(help: "Validate the session only when provider access is explicitly authorized")
+    Test,
+}
+
+
+@derive(cli.Command)
+pub enum Subcommand {
+    @cli.Command(help: "Create the config file and archive directory without overwriting existing files")
+    Init,
+    @cli.Command(help: "Show offline scan and local artifact state")
+    Status,
+    @cli.Command(help: "Manage local session credentials without contacting Humble unless auth test is explicitly enabled")
+    Auth { command: AuthSubcommand }
+    @cli.Command(help: "Copy an existing ebook into the archive without deleting its source")
+    Import {
+        @cli.Command(positional: true, value_name: "PATH", help: "Path to an EPUB, PDF, or CBZ file")
+        path: str,
+    },
+    @cli.Command(help: "Recheck local archive artifacts against their recorded SHA-256")
+    Verify,
+    @cli.Command(help: "List the offline library")
+    Library { command: LibrarySubcommand },
+    @cli.Command(help: "Export a portable sanitized inventory")
+    Export {
+        @cli.Command(long: "format", value_name: "FORMAT", default: "json", help: "Output format: json or csv")
+        format: str,
+    },
+    @cli.Command(help: "Plan from cached inventory without contacting Humble")
+    Backup {
+        @cli.Command(long: "dry-run", help: "Print a deterministic offline plan only")
+        dry_run: bool,
+        @cli.Command(long: "format", value_name: "FORMATS", help: "Comma-separated format filter: epub, pdf, cbz")
+        formats: Option<str>,
+    },
+}
+
+@derive(cli.Command)
+@cli.Command(name: "humbleblood", about: "Local-first archive for purchased ebooks")
+pub struct Cli {
+    pub global: GlobalOpts,
+    pub command: Subcommand,
+}

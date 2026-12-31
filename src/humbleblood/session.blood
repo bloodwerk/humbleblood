@@ -1,7 +1,7 @@
 namespace humbleblood
 
 const MAX_SESSION_COOKIE_BYTES: u64 = 4096u64
-const SESSION_COOKIE_PROMPT: str = "Humble session cookie (input hidden, not stored): "
+const SESSION_COOKIE_PROMPT: str = "Humble session cookie (input hidden): "
 
 @derive(std.Eq, Copy)
 pub enum SessionError {
@@ -28,7 +28,7 @@ priv fn valid_cookie_octet(byte: u8) -> bool {
     byte == 33u8 || (byte >= 35u8 && byte <= 43u8) || (byte >= 45u8 && byte <= 58u8) || (byte >= 60u8 && byte <= 91u8) || (byte >= 93u8 && byte <= 126u8)
 }
 
-priv fn parse_session_cookie(input: [u8]) -> SessionCookie fails { SessionError } {
+pub fn parse_session_cookie(input: [u8]) -> SessionCookie fails { SessionError } {
     if input.is_empty() { fail SessionError.InvalidCookie }
     if input.len() > MAX_SESSION_COOKIE_BYTES { fail SessionError.InputTooLarge }
     let separator: u64 = for i in 0u64..input.len() {
@@ -83,7 +83,7 @@ priv fn read_bounded_session_input() -> std.bytes.Bytes needs { std.sys.Stdio } 
     }
 }
 
-priv fn read_session_cookie() -> SessionCookie needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, SessionError } {
+pub fn read_session_cookie() -> SessionCookie needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, SessionError } {
     let input: std.bytes.Bytes = if std.sys.Stdio.is_tty(0i32) {
         std.sys.Tty.prompt_no_echo(SESSION_COOKIE_PROMPT, MAX_SESSION_COOKIE_BYTES)?
     } else {
@@ -93,9 +93,19 @@ priv fn read_session_cookie() -> SessionCookie needs { std.sys.Stdio, std.sys.Tt
     parse_session_input(input.view_of())?
 }
 
-priv fn clear_session_cookie(move cookie: SessionCookie) {
+pub fn clear_session_cookie(move cookie: SessionCookie) {
     let SessionCookie { name: _, value } = move cookie
     value.zeroize()
+}
+
+pub fn serialize_session_cookie(move cookie: SessionCookie) -> std.bytes.Bytes {
+    let SessionCookie { name, value } = move cookie
+    let encoded: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len() + value.len() + 1u64)
+    encoded.push_str(name)
+    encoded.push_byte(61u8)
+    encoded.push_bytes(value.view_of())
+    value.zeroize()
+    encoded
 }
 
 priv fn session_cookie_value_is(cookie: view SessionCookie, expected: str) -> bool {
