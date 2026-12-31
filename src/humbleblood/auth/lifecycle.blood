@@ -1,18 +1,50 @@
 namespace humbleblood.auth
 
-pub fn login(storage: str, base: str) -> Status needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { StoreError, humbleblood.SessionError, std.sys.IoError } {
+pub fn login(storage: str, base: str, input_format: str, cookie_name: Option<str>) -> Status needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { StoreError, humbleblood.SessionError, std.sys.IoError } {
     if storage != "file" { fail StoreError.BackendUnavailable }
-    let cookie: humbleblood.SessionCookie = humbleblood.read_session_cookie()?
+    let cookie: humbleblood.SessionCookie = humbleblood.read_session_cookie(input_format, cookie_name)?
     save_file(base, move cookie)?
     Status { backend: "file", present: true }
 }
 
-pub fn update(storage: str, base: str) -> Status needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { StoreError, humbleblood.SessionError, std.sys.IoError } {
+pub fn update(storage: str, base: str, input_format: str, cookie_name: Option<str>) -> Status needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { StoreError, humbleblood.SessionError, std.sys.IoError } {
     if storage != "file" { fail StoreError.BackendUnavailable }
     if !status(storage, base)?.present { fail StoreError.Missing }
-    let cookie: humbleblood.SessionCookie = humbleblood.read_session_cookie()?
+    let cookie: humbleblood.SessionCookie = humbleblood.read_session_cookie(input_format, cookie_name)?
     save_file(base, move cookie)?
     Status { backend: "file", present: true }
+}
+
+priv fn persist_verified_candidate(base: str, move cookie: humbleblood.SessionCookie, verification: humbleblood.SessionVerification) -> humbleblood.SessionVerification needs { std.os.Libc, std.sys.Fs } fails { StoreError } {
+    if verification == .Authenticated {
+        save_file(base, move cookie)?
+    } else {
+        humbleblood.clear_session_cookie(move cookie)
+    }
+    verification
+}
+
+pub fn login_verified(storage: str, base: str, live_enabled: bool, input_format: str, move cookie_name: Option<str>) -> humbleblood.SessionVerification needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Env, std.sys.Process } fails { StoreError, humbleblood.SessionError, humbleblood.ProviderGateError, std.sys.IoError } {
+    humbleblood.require_session_status(live_enabled)?
+    if storage != "file" { fail StoreError.BackendUnavailable }
+    let candidate: humbleblood.SessionCookie = humbleblood.read_session_cookie(input_format, cookie_name)?
+    let verified: Result<humbleblood.SessionVerification, humbleblood.ProviderGateError> = try { humbleblood.verify_session(live_enabled, candidate)? }
+    match move verified {
+        .Ok(verification) => persist_verified_candidate(base, move candidate, verification)?,
+        .Err(error) => { humbleblood.clear_session_cookie(move candidate); fail error },
+    }
+}
+
+pub fn update_verified(storage: str, base: str, live_enabled: bool, input_format: str, move cookie_name: Option<str>) -> humbleblood.SessionVerification needs { std.os.Libc, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Env, std.sys.Process } fails { StoreError, humbleblood.SessionError, humbleblood.ProviderGateError, std.sys.IoError } {
+    humbleblood.require_session_status(live_enabled)?
+    if storage != "file" { fail StoreError.BackendUnavailable }
+    if !status(storage, base)?.present { fail StoreError.Missing }
+    let candidate: humbleblood.SessionCookie = humbleblood.read_session_cookie(input_format, cookie_name)?
+    let verified: Result<humbleblood.SessionVerification, humbleblood.ProviderGateError> = try { humbleblood.verify_session(live_enabled, candidate)? }
+    match move verified {
+        .Ok(verification) => persist_verified_candidate(base, move candidate, verification)?,
+        .Err(error) => { humbleblood.clear_session_cookie(move candidate); fail error },
+    }
 }
 
 pub fn logout(storage: str, base: str) -> Status needs { std.os.Libc, std.sys.Fs } fails { StoreError } {
@@ -22,10 +54,10 @@ pub fn logout(storage: str, base: str) -> Status needs { std.os.Libc, std.sys.Fs
     status(storage, base)?
 }
 
-pub fn test_live_auth(live_enabled: bool, storage: str, base: str) needs { std.os.Libc, std.sys.Fs } fails { humbleblood.ProviderGateError, StoreError } {
-    humbleblood.require_live(live_enabled)?
+pub fn test_live_auth(live_enabled: bool, storage: str, base: str) -> humbleblood.SessionVerification needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } fails { humbleblood.ProviderGateError, StoreError } {
+    humbleblood.require_session_status(live_enabled)?
     if storage != "file" { fail StoreError.BackendUnavailable }
     let cookie: humbleblood.SessionCookie = load_file(base)?
     defer humbleblood.clear_session_cookie(move cookie)
-    fail humbleblood.ProviderGateError.AdapterUnavailable
+    humbleblood.verify_session(live_enabled, cookie)?
 }

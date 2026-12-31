@@ -72,7 +72,7 @@ test "transport policy has fail-closed defaults and fake-time pacing" {
 
 test "fake transport returns only the configured matching response" {
     let response: HttpResponse = HttpResponse { status: 302u16, headers: [HttpHeader { name: "location", value: "/home/library/login" }], body: "" }
-    let fake: FakeTransport = fake_transport(.Get, "https://library.invalid/home/library", response)
+    let fake: FakeTransport = fake_transport(.Get, "https://library.invalid/home/library", false, response)
     let request: HttpRequest = HttpRequest { method: .Get, url: "https://library.invalid/home/library", headers: [], body: .None, use_session: false }
     let received: HttpResponse = fake_send(fake, request)?
     assert response_disposition(received) == .LoginRedirect

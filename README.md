@@ -36,6 +36,10 @@ cd humbleblood-0.1.0-linux-x86_64
 
 ```
 humbleblood init                          # create config and archive
+humbleblood auth login                    # stores a locally entered raw value or Ory cookie pair
+humbleblood auth login --input-format raw # raw value containing equals signs
+humbleblood auth login --verify            # gated session check before credential storage
+humbleblood auth test                      # fixed-origin session check only
 humbleblood import PATH                   # copy an existing ebook in
 humbleblood verify                        # recheck local artifacts
 humbleblood library list                  # list the offline library
@@ -45,6 +49,9 @@ humbleblood backup --dry-run [--format]   # deterministic offline plan
 ```
 
 Configuration precedence is `--config`, `HUMBLEBLOOD_CONFIG`, then `${XDG_CONFIG_HOME:-$HOME/.config}/humbleblood/config.toml`. Archive precedence is `--archive`, `HUMBLEBLOOD_ARCHIVE`, then `archive.path`. See [config.example.toml](config.example.toml) for supported settings. `init` never overwrites an existing config. `network.live_enabled` is not owner authorization.
+
+
+Session verification requires `network.live_enabled = true` and the separately recorded owner authorization. It is limited to the fixed session-status endpoint; broader provider actions remain blocked while access is unverified. No live credential was provided and no provider request was made in this implementation run.
 Exit codes: 0 success, 1 operational failure, 2 invalid input, 3 authentication
 required, 4 access denied or policy blocked, 5 partial completion, 6 integrity
 failure, 130 interrupted.

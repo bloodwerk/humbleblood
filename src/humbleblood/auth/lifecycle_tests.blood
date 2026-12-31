@@ -1,20 +1,62 @@
 namespace humbleblood.auth
 
-test "authorized auth test reaches the credential store rather than being gate-blocked" {
+
+
+fn lifecycle_test_base() -> str needs { std.sys.Env } fails { StoreError } {
+    let home: str = match std.sys.Env.var("HOME") {
+        .Some(path) => path,
+        .None => fail StoreError.BackendUnavailable,
+    }
+    std.path.join(std.path.join(home, ".config"), ".humbleblood-lifecycle-${std.os.current_pid()}-${std.perf.now_ns()}")
+}
+@tag("userns")
+test "authorized session check with absent credential stops before transport" {
     provide { std.os.Libc, std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("humbleblood-auth-gate")?
-        let root: str = std.r#test.TempDir.path(dir)
-        defer std.r#test.TempDir.close_quiet(move dir)
-        let base: str = std.path.join(root, "credentials")
-        let reached: bool = try { test_live_auth(true, "file", base)?; false } catch {
+        let base: str = lifecycle_test_base()?
+        let cookie_path: str = std.path.join(std.path.join(base, "credentials"), "session.cookie")
+        let missing: bool = try { test_live_auth(true, "file", base)?; false } catch {
+            humbleblood.ProviderGateError.LiveDisabled => false,
+            humbleblood.ProviderGateError.OwnerAuthorizationMissing => false,
+            humbleblood.ProviderGateError.ProviderAccessUnverified => false,
+            humbleblood.ProviderGateError.AdapterUnavailable => false,
             StoreError.Missing => true,
-            StoreError.UnsafePermissions => true,
-            StoreError.Invalid => true,
-            StoreError.BackendUnavailable => true,
-            StoreError.IoFailure => true,
-            _ => false,
+            StoreError.Invalid => false,
+            StoreError.UnsafePermissions => false,
+            StoreError.BackendUnavailable => false,
+            StoreError.IoFailure => false,
         }
-        assert reached
+        assert missing
+        assert !std.sys.Fs.exists(cookie_path)?
+        std.sys.Fs.remove_tree(base)?
+    }
+}
+
+@tag("userns")
+test "failed provider verification preserves the old credential and authenticated verification rotates it" {
+    provide { std.os.Libc, std.sys.Host } {
+        let base: str = lifecycle_test_base()?
+        let original: Vec<u8> = std.bytes.of_str("ory_session_test=original-canary")
+        let replacement: Vec<u8> = std.bytes.of_str("ory_session_test=replacement-canary")
+        defer original.zeroize()
+        defer replacement.zeroize()
+        let first: humbleblood.SessionCookie = humbleblood.parse_session_cookie(original.view_of())?
+        save_file(base, move first)?
+        let rejected_candidate: humbleblood.SessionCookie = humbleblood.parse_session_cookie(replacement.view_of())?
+        let rejected: humbleblood.SessionVerification = persist_verified_candidate(base, move rejected_candidate, .Rejected)?
+        assert rejected == .Rejected
+        let preserved: humbleblood.SessionCookie = load_file(base)?
+        let preserved_bytes: std.bytes.Bytes = humbleblood.serialize_session_cookie(move preserved)
+        defer preserved_bytes.zeroize()
+        assert preserved_bytes.view_of() == original.view_of()
+        let accepted_candidate: humbleblood.SessionCookie = humbleblood.parse_session_cookie(replacement.view_of())?
+        let accepted: humbleblood.SessionVerification = persist_verified_candidate(base, move accepted_candidate, .Authenticated)?
+        assert accepted == .Authenticated
+        let rotated: humbleblood.SessionCookie = load_file(base)?
+        let rotated_bytes: std.bytes.Bytes = humbleblood.serialize_session_cookie(move rotated)
+        defer rotated_bytes.zeroize()
+        assert rotated_bytes.view_of() == replacement.view_of()
+        delete_file(base)?
+        std.sys.Fs.remove_tree(base)?
     }
 }
 

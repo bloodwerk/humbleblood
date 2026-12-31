@@ -51,3 +51,79 @@ test "session cookie input is bounded" {
     }
     assert too_large
 }
+
+
+priv fn session_input_fails_with(input: str, input_format: str, cookie_name: Option<str>, expected: SessionError) -> bool {
+    let bytes: Vec<u8> = std.bytes.of_str(input)
+    let result: Result<SessionCookie, SessionError> = try { parse_session_input_with_options(bytes.view_of(), input_format, cookie_name)? }
+    match move result {
+        .Err(error) => error == expected,
+        .Ok(cookie) => { clear_session_cookie(move cookie); false },
+    }
+}
+
+
+priv fn session_bytes_fail_with(input: [u8], input_format: str, cookie_name: Option<str>, expected: SessionError) -> bool {
+    let result: Result<SessionCookie, SessionError> = try { parse_session_input_with_options(input, input_format, cookie_name)? }
+    match move result {
+        .Err(error) => error == expected,
+        .Ok(cookie) => { clear_session_cookie(move cookie); false },
+    }
+}
+
+test "raw and pair input normalize to the same canonical cookie" {
+    let raw: Vec<u8> = std.bytes.of_str("synthetic-browser-token\n")
+    let pair: Vec<u8> = std.bytes.of_str("ory_session_stoiccohens510ht9xek=synthetic-browser-token\r\n")
+    let raw_cookie: SessionCookie = parse_session_input_with_options(raw.view_of(), "auto", .None)?
+    let raw_encoded: std.bytes.Bytes = serialize_session_cookie(move raw_cookie)
+    defer raw_encoded.zeroize()
+    let pair_cookie: SessionCookie = parse_session_input_with_options(pair.view_of(), "auto", .None)?
+    let pair_encoded: std.bytes.Bytes = serialize_session_cookie(move pair_cookie)
+    defer pair_encoded.zeroize()
+    assert raw_encoded.view_of() == pair_encoded.view_of()
+}
+
+test "explicit raw mode preserves embedded equals and accepts an alternate Ory name" {
+    let raw: Vec<u8> = std.bytes.of_str("opaque-token==with=equals")
+    let named: SessionCookie = parse_session_input_with_options(raw.view_of(), "raw", Option.Some("ory_session_alternate-2"))?
+    assert named.name == "ory_session_alternate-2"
+    assert session_cookie_value_is(named, "opaque-token==with=equals")
+    clear_session_cookie(move named)
+    let pair: Vec<u8> = std.bytes.of_str("ory_session_alternate-2=token-value")
+    let alternate: SessionCookie = parse_session_input_with_options(pair.view_of(), "auto", .None)?
+    assert alternate.name == "ory_session_alternate-2"
+    clear_session_cookie(move alternate)
+}
+
+test "input modes classify empty malformed wrong-name and ambiguous input" {
+    assert session_input_fails_with("\n", "auto", .None, .EmptyInput)
+    assert session_input_fails_with("session_name=wrong-cookie", "auto", .None, .UnsupportedCookieName)
+    assert session_input_fails_with("_simpleauth_sess=legacy-token", "auto", .None, .UnsupportedCookieName)
+    assert session_input_fails_with("ory_session_other=token", "raw", Option.Some("ory_session_expected"), .UnsupportedCookieName)
+    assert session_input_fails_with("Cookie: ory_session_test=value", "auto", .None, .MalformedInput)
+    assert session_input_fails_with("Set-Cookie: ory_session_test=value; Path=/", "auto", .None, .MalformedInput)
+    assert session_input_fails_with("ory_session_test=value; other=token", "auto", .None, .MalformedInput)
+    assert session_input_fails_with("ory_session_test=\"quoted\"", "pair", .None, .MalformedInput)
+    assert session_input_fails_with("ory_session_test=é", "pair", .None, .MalformedInput)
+    assert session_input_fails_with("opaque\rvalue", "raw", .None, .MalformedInput)
+    let with_nul: Vec<u8> = std.bytes.of_str("ory_session_test=token")
+    with_nul.push(0u8)
+    assert session_bytes_fail_with(with_nul.view_of(), "auto", .None, .MalformedInput)
+    assert session_input_fails_with("opaque=token", "auto", .None, .UnsupportedCookieName)
+    assert session_input_fails_with("é=value", "auto", .None, .AmbiguousInput)
+    assert session_input_fails_with("token value", "raw", .None, .MalformedInput)
+    assert session_input_fails_with("opaque-token", "unknown", .None, .InvalidInputFormat)
+}
+
+test "input bounds cover canonical expansion and exact pair maximum" {
+    let exact: str = "ory_session_abc="
+    for _ in 0u64..MAX_SESSION_COOKIE_BYTES - exact.len() { exact.push("x") }
+    let exact_bytes: Vec<u8> = std.bytes.of_str(exact)
+    let accepted: SessionCookie = parse_session_input_with_options(exact_bytes.view_of(), "pair", .None)?
+    clear_session_cookie(move accepted)
+    let raw: str = ""
+    for _ in 0u64..MAX_SESSION_COOKIE_BYTES { raw.push("x") }
+    assert session_input_fails_with(raw, "raw", .None, .InputTooLarge)
+    raw.push("x")
+    assert session_input_fails_with(raw, "raw", .None, .InputTooLarge)
+}

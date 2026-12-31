@@ -10,6 +10,16 @@ priv struct AuthActionOutput {
     present: bool,
     authenticated: bool,
 }
+
+
+@derive(std.Json)
+priv struct AuthVerificationOutput {
+    action: str,
+    status: str,
+    authenticated: bool,
+    credential_present: bool,
+    retry_after_seconds: Option<u64>,
+}
 @derive(std.Eq, Copy)
 priv enum Fault {
     HomeUnavailable,
@@ -143,6 +153,55 @@ priv fn print_auth_action(json: bool, action: str, result: humbleblood.auth.Stat
     0u8
 }
 
+
+priv fn session_verification_name(verification: humbleblood.SessionVerification) -> str {
+    match verification {
+        .Authenticated => "authenticated",
+        .Rejected => "rejected",
+        .AccessDenied => "access_denied",
+        .RateLimited { .. } => "rate_limited",
+        .Unavailable => "unavailable",
+        .UnexpectedResponse => "unexpected_response",
+    }
+}
+
+priv fn print_auth_verification(json: bool, action: str, verification: humbleblood.SessionVerification, credential_present: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let retry_after_seconds: Option<u64> = match verification {
+        .RateLimited { retry_after_seconds } => retry_after_seconds,
+        _ => .None,
+    }
+    let output: AuthVerificationOutput = AuthVerificationOutput {
+        action: action.clone(),
+        status: session_verification_name(verification),
+        authenticated: verification == .Authenticated,
+        credential_present,
+        retry_after_seconds,
+    }
+    if json {
+        std.sys.Stdio.write_out(std.json.encode(output))?
+        std.sys.Stdio.write_out("\n")?
+    } else {
+        match verification {
+            .Authenticated if action == "tested" => std.sys.Stdio.write_out("Humble session authenticated.\n")?,
+            .Authenticated => std.sys.Stdio.write_out("Session authenticated. Credential stored locally.\n")?,
+            .Rejected => std.sys.Stdio.write_out("Session rejected or anonymous; credential was not changed.\n")?,
+            .AccessDenied => std.sys.Stdio.write_out("Provider access denied; credential was not changed.\n")?,
+            .RateLimited { retry_after_seconds: .Some(seconds) } => std.sys.Stdio.write_out("Session test rate limited; wait at least ${seconds} seconds before a manual retry.\n")?,
+            .RateLimited { retry_after_seconds: .None } => std.sys.Stdio.write_out("Session test rate limited; no bounded retry delay was supplied.\n")?,
+            .Unavailable => std.sys.Stdio.write_out("Session provider or transport unavailable; credential was not changed.\n")?,
+            .UnexpectedResponse => std.sys.Stdio.write_out("Unexpected session protocol response; credential was not changed.\n")?,
+        }
+    }
+    match verification {
+        .Authenticated => 0u8,
+        .Rejected => 4u8,
+        .AccessDenied => 4u8,
+        .RateLimited { .. } => 5u8,
+        .Unavailable => 1u8,
+        .UnexpectedResponse => 1u8,
+    }
+}
+
 priv fn print_import(json: bool, result: ImportResult) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if json {
         std.sys.Stdio.write_out(std.json.encode(result))?
@@ -209,7 +268,7 @@ priv fn print_backup(json: bool, report: BackupDryRun) -> u8 needs { std.sys.Std
     0u8
 }
 
-fn execute(cli: humbleblood.cli.Cli) -> u8 needs { std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, std.NotFound, std.json.Bad, std.Malformed, toml.Error, humbleblood.config.Error, StateError, Fault, humbleblood.auth.StoreError, humbleblood.SessionError, humbleblood.ProviderGateError } {
+fn execute(cli: humbleblood.cli.Cli) -> u8 needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, std.NotFound, std.json.Bad, std.Malformed, toml.Error, humbleblood.config.Error, StateError, Fault, humbleblood.auth.StoreError, humbleblood.SessionError, humbleblood.ProviderGateError } {
     let home: str = match std.sys.Env.var("HOME") {
         .Some(path) if !path.is_empty() => path,
         _ => fail Fault.HomeUnavailable,
@@ -255,23 +314,34 @@ fn execute(cli: humbleblood.cli.Cli) -> u8 needs { std.os.Libc, std.sys.Env, std
             print_backup(cli.global.json, backup_dry_run(archive, load_inventory(archive)?, filters))?
         },
         .Auth { command } => {
-            if command is .Test { humbleblood.auth.test_live_auth(settings.live_enabled, settings.storage, credential_base)?; fail humbleblood.ProviderGateError.AdapterUnavailable }
-            let base: str = credential_base
-            let result: humbleblood.auth.Status = if command is .Login {
-                humbleblood.auth.login(settings.storage, base)?
-            } else if command is .Update {
-                humbleblood.auth.update(settings.storage, base)?
-            } else if command is .Status {
-                humbleblood.auth.status(settings.storage, base)?
-            } else {
-                humbleblood.auth.logout(settings.storage, base)?
-            }
-            if command is .Status { print_auth_status(cli.global.json, result)? } else if command is .Login {
-                print_auth_action(cli.global.json, "stored", result)?
-            } else if command is .Update {
-                print_auth_action(cli.global.json, "updated", result)?
-            } else {
-                print_auth_action(cli.global.json, "logged_out", result)?
+            match command {
+                .Test => {
+                    let verification: humbleblood.SessionVerification = humbleblood.auth.test_live_auth(settings.live_enabled, settings.storage, credential_base)?
+                    let stored: humbleblood.auth.Status = humbleblood.auth.status(settings.storage, credential_base)?
+                    print_auth_verification(cli.global.json, "tested", verification, stored.present)?
+                },
+                .Login { input_format, cookie_name, verify } => {
+                    let format: str = input_format.clone().unwrap_or("auto")
+                    if verify {
+                        let verification: humbleblood.SessionVerification = humbleblood.auth.login_verified(settings.storage, credential_base, settings.live_enabled, format, cookie_name.clone())?
+                        let stored: humbleblood.auth.Status = humbleblood.auth.status(settings.storage, credential_base)?
+                        print_auth_verification(cli.global.json, "verified_login", verification, stored.present)?
+                    } else {
+                        print_auth_action(cli.global.json, "stored", humbleblood.auth.login(settings.storage, credential_base, format, cookie_name)?)?
+                    }
+                },
+                .Update { input_format, cookie_name, verify } => {
+                    let format: str = input_format.clone().unwrap_or("auto")
+                    if verify {
+                        let verification: humbleblood.SessionVerification = humbleblood.auth.update_verified(settings.storage, credential_base, settings.live_enabled, format, cookie_name.clone())?
+                        let stored: humbleblood.auth.Status = humbleblood.auth.status(settings.storage, credential_base)?
+                        print_auth_verification(cli.global.json, "verified_update", verification, stored.present)?
+                    } else {
+                        print_auth_action(cli.global.json, "updated", humbleblood.auth.update(settings.storage, credential_base, format, cookie_name)?)?
+                    }
+                },
+                .Status => print_auth_status(cli.global.json, humbleblood.auth.status(settings.storage, credential_base)?)?,
+                .Logout => print_auth_action(cli.global.json, "logged_out", humbleblood.auth.logout(settings.storage, credential_base)?)?,
             }
         },
         .Init => 0u8,
@@ -305,6 +375,11 @@ pub fn main() -> u8 {
             humbleblood.auth.StoreError.BackendUnavailable => { std.sys.Stdio.eprintln("humbleblood: credential backend unavailable; set auth.storage = \"file\" to explicitly opt into plaintext file storage"); 1u8 },
             humbleblood.auth.StoreError.IoFailure => { std.sys.Stdio.eprintln("humbleblood: credential store operation failed"); 1u8 },
             humbleblood.SessionError.InvalidCookie => { std.sys.Stdio.eprintln("humbleblood: input is not a valid single session cookie"); 2u8 },
+            humbleblood.SessionError.EmptyInput => { std.sys.Stdio.eprintln("humbleblood: session cookie input is empty"); 2u8 },
+            humbleblood.SessionError.MalformedInput => { std.sys.Stdio.eprintln("humbleblood: session cookie input is malformed"); 2u8 },
+            humbleblood.SessionError.UnsupportedCookieName => { std.sys.Stdio.eprintln("humbleblood: unsupported session cookie name"); 2u8 },
+            humbleblood.SessionError.AmbiguousInput => { std.sys.Stdio.eprintln("humbleblood: ambiguous session input; select --input-format raw or pair"); 2u8 },
+            humbleblood.SessionError.InvalidInputFormat => { std.sys.Stdio.eprintln("humbleblood: input format must be auto, raw, or pair"); 2u8 },
             humbleblood.SessionError.InputTooLarge => { std.sys.Stdio.eprintln("humbleblood: session cookie input exceeds 4096 bytes"); 2u8 },
             std.NotFound => { std.sys.Stdio.eprintln("humbleblood: path has no parent directory"); 2u8 },
             toml.Error { line, col, msg, .. } => { std.sys.Stdio.eprintln("humbleblood: invalid config at $line:$col: $msg"); 2u8 },

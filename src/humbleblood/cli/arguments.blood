@@ -22,12 +22,26 @@ pub enum LibrarySubcommand {
         query: str,
     },
 }
-@derive(cli.Command, Copy)
+@derive(cli.Command)
 pub enum AuthSubcommand {
     @cli.Command(help: "Store a locally supplied session cookie without contacting Humble")
-    Login,
+    Login {
+        @cli.Command(long: "input-format", value_name: "FORMAT", help: "Cookie input format: auto, raw, or pair")
+        input_format: Option<str>,
+        @cli.Command(long: "cookie-name", value_name: "NAME", help: "Ory session cookie name for raw input")
+        cookie_name: Option<str>,
+        @cli.Command(long: "verify", help: "Verify the candidate with the provider before storing it")
+        verify: bool,
+    },
     @cli.Command(help: "Atomically replace the locally stored session cookie")
-    Update,
+    Update {
+        @cli.Command(long: "input-format", value_name: "FORMAT", help: "Cookie input format: auto, raw, or pair")
+        input_format: Option<str>,
+        @cli.Command(long: "cookie-name", value_name: "NAME", help: "Ory session cookie name for raw input")
+        cookie_name: Option<str>,
+        @cli.Command(long: "verify", help: "Verify the candidate with the provider before storing it")
+        verify: bool,
+    },
     @cli.Command(help: "Show the configured credential backend and whether a credential is stored")
     Status,
     @cli.Command(help: "Delete the local credential without contacting Humble")
@@ -35,8 +49,6 @@ pub enum AuthSubcommand {
     @cli.Command(help: "Validate the session only when provider access is explicitly authorized")
     Test,
 }
-
-
 @derive(cli.Command)
 pub enum Subcommand {
     @cli.Command(help: "Create the config file and archive directory without overwriting existing files")

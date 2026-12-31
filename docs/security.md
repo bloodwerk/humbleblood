@@ -26,14 +26,7 @@ own service.
 
 ## Network policy
 
-HTTPS is allowed only for explicitly configured hosts, and the current production
-policy has no allowed hosts. Userinfo, fragments, and non-default ports are rejected.
-Plain HTTP is accepted only for `127.0.0.1` under a test-only policy that cannot be
-selected through CLI or config. A session cookie requires an exact matching session
-host and is never sent to a different CDN host. Denials (401, 403, login redirects,
-logged-out markers) are terminal. The central live gate remains closed because owner
-authorization and provider access verification are absent. CI runs tests inside a
-loopback-only network namespace (`scripts/netns-test.sh`).
+HTTPS is allowed only for explicitly configured hosts. The generic production policy has no allowed hosts. The gated session-status client is pinned to the reviewed Humble origin and path. Userinfo, fragments, and non-default ports are rejected. Plain HTTP is accepted only for `127.0.0.1` under a test-only policy that cannot be selected through CLI or config. A session cookie requires an exact matching session host and is never sent to a different CDN host. Denials (401, 403, login redirects, logged-out markers) are terminal. The broad provider gate remains closed because provider access verification is absent. A separate session-status gate permits only the fixed auth check when live access is enabled and the recorded bounded owner authorization applies. That authorization is documented in `docs/humbleblood-v0.2.0-decisions.md`. CI runs tests inside a loopback-only network namespace (`scripts/netns-test.sh`).
 
 ## Integrity
 

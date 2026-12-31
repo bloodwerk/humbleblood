@@ -30,6 +30,14 @@ test "CLI parses the offline auth lifecycle commands" {
     assert login.command is humbleblood.cli.Subcommand.Auth { command: .Login }
     let update: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["auth", "update"])?
     assert update.command is humbleblood.cli.Subcommand.Auth { command: .Update }
+    let raw: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["auth", "login", "--input-format", "raw", "--cookie-name", "ory_session_alternate"])?
+    assert raw.command is humbleblood.cli.Subcommand.Auth { command: .Login { input_format, cookie_name, verify, .. } } && input_format == Option.Some("raw") && cookie_name == Option.Some("ory_session_alternate") && !verify
+    let pair: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["auth", "update", "--input-format", "pair"])?
+    assert pair.command is humbleblood.cli.Subcommand.Auth { command: .Update { input_format, .. } } && input_format == Option.Some("pair")
+    let verified_login: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["auth", "login", "--verify"])?
+    assert verified_login.command is humbleblood.cli.Subcommand.Auth { command: .Login { verify, .. } } && verify
+    let verified_update: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["auth", "update", "--verify"])?
+    assert verified_update.command is humbleblood.cli.Subcommand.Auth { command: .Update { verify, .. } } && verify
     let auth_status: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["auth", "status"])?
     assert auth_status.command is humbleblood.cli.Subcommand.Auth { command: .Status }
     let logout: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["auth", "logout"])?

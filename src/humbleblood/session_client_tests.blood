@@ -1,0 +1,81 @@
+namespace humbleblood
+
+priv fn session_test_response(status: u16, move body: str) -> HttpResponse {
+    HttpResponse {
+        status,
+        headers: [HttpHeader { name: "Content-Type", value: "application/json; charset=utf-8" }],
+        body,
+    }
+}
+
+priv fn session_test_fake_result(move response: HttpResponse) -> SessionVerification needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError, TransportError, SessionError } {
+    let cookie_bytes: Vec<u8> = std.bytes.of_str("ory_session_test=synthetic-session-token")
+    let cookie: SessionCookie = parse_session_cookie(cookie_bytes.view_of())?
+    defer clear_session_cookie(move cookie)
+    let policy: TransportPolicy = session_status_policy()
+    let fake: FakeTransport = fake_transport(.Get, "https://www.humblebundle.com/api/auth/session-status", true, move response)
+    let transport: SessionClientTransport = SessionClientTransport.Fake { transport: fake }
+    verify_session_with_transport(move transport, policy, cookie)?
+}
+
+test "session status request is fixed to the approved HTTPS origin and carries the session" {
+    let request: HttpRequest = session_status_request()
+    assert request.method == .Get
+    assert request.url == "https://www.humblebundle.com/api/auth/session-status"
+    assert request.use_session
+    assert request.body is .None
+    assert request.headers.len() == 1u64
+    assert request.headers[0].name == "Accept"
+    assert request.headers[0].value == "application/json"
+    provide { std.sys.Host } {
+        let result: SessionVerification = session_test_fake_result(session_test_response(200u16, "{\"status\":\"authenticated\"}"))?
+        assert result == .Authenticated
+    }
+}
+
+test "session status classifies rejected denied rate-limited unavailable and login redirect replies" {
+    provide { std.sys.Host } {
+        assert session_test_fake_result(session_test_response(200u16, "{\"status\":\"anonymous\"}"))? == .Rejected
+        assert session_test_fake_result(session_test_response(401u16, "not-json"))? == .Rejected
+        assert session_test_fake_result(session_test_response(403u16, "not-json"))? == .AccessDenied
+        assert session_test_fake_result(HttpResponse { status: 429u16, headers: [HttpHeader { name: "Retry-After", value: "12" }], body: "" })? == .RateLimited { retry_after_seconds: .Some(12u64) }
+        assert session_test_fake_result(HttpResponse { status: 429u16, headers: [HttpHeader { name: "Retry-After", value: "99999" }], body: "" })? == .RateLimited { retry_after_seconds: .None }
+        assert session_test_fake_result(session_test_response(503u16, "not-json"))? == .Unavailable
+        assert session_test_fake_result(HttpResponse { status: 302u16, headers: [HttpHeader { name: "Location", value: "/login" }], body: "" })? == .Rejected
+        assert session_test_fake_result(HttpResponse { status: 302u16, headers: [HttpHeader { name: "Location", value: "https://elsewhere.invalid/" }], body: "" })? == .UnexpectedResponse
+        assert session_test_fake_result(session_test_response(404u16, "{}"))? == .UnexpectedResponse
+    }
+}
+
+test "session status fails closed on non-JSON malformed duplicate and unknown statuses" {
+    let html: HttpResponse = HttpResponse { status: 200u16, headers: [HttpHeader { name: "Content-Type", value: "text/html" }], body: "<html>login</html>" }
+    assert session_status_from_response(html) == .UnexpectedResponse
+    assert session_status_from_response(session_test_response(200u16, "not-json")) == .UnexpectedResponse
+    assert session_status_from_response(session_test_response(200u16, "{\"status\":\"other\"}")) == .UnexpectedResponse
+    assert session_status_from_response(session_test_response(200u16, "{\"status\":\"authenticated\",\"status\":\"anonymous\"}")) == .UnexpectedResponse
+    assert session_status_from_response(session_test_response(200u16, "[]")) == .UnexpectedResponse
+    assert session_status_from_response(HttpResponse { status: 200u16, headers: [], body: "{\"status\":\"authenticated\"}" }) == .UnexpectedResponse
+}
+
+test "session cookie policy rejects cleartext and non-origin hosts" {
+    let policy: TransportPolicy = session_status_policy()
+    let cookie_bytes: Vec<u8> = std.bytes.of_str("ory_session_test=synthetic-session-token")
+    let cookie: SessionCookie = parse_session_cookie(cookie_bytes.view_of())?
+    defer clear_session_cookie(move cookie)
+    let insecure: HttpRequest = HttpRequest { method: .Get, url: "http://www.humblebundle.com/api/auth/session-status", headers: [], body: .None, use_session: true }
+    let insecure_result: Result<(), TransportError> = try { validate_request(insecure, policy, Option.Some(cookie))? }
+    assert insecure_result is .Err(TransportError.UnapprovedHost)
+    let cdn: HttpRequest = HttpRequest { method: .Get, url: "https://cdn.humble.com/api/auth/session-status", headers: [], body: .None, use_session: true }
+    let cdn_result: Result<(), TransportError> = try { validate_request(cdn, policy, Option.Some(cookie))? }
+    assert cdn_result is .Err(TransportError.UnapprovedHost)
+}
+
+test "session client rejects disabled live access before transport use" {
+    provide { std.sys.Host } {
+        let cookie_bytes: Vec<u8> = std.bytes.of_str("ory_session_test=synthetic-session-token")
+        let cookie: SessionCookie = parse_session_cookie(cookie_bytes.view_of())?
+        defer clear_session_cookie(move cookie)
+        let gated: Result<SessionVerification, ProviderGateError> = try { verify_session(false, cookie)? }
+        assert gated is .Err(ProviderGateError.LiveDisabled)
+    }
+}

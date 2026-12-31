@@ -9,11 +9,16 @@ pub enum ProviderGateError {
 }
 
 const OWNER_AUTHORIZED: bool = true
-const PROVIDER_ACCESS_VERIFIED: bool = true
+const PROVIDER_ACCESS_VERIFIED: bool = false
 priv fn gate_check(live_enabled: bool, owner_authorized: bool, access_verified: bool) fails { ProviderGateError } {
     if !live_enabled { fail ProviderGateError.LiveDisabled }
     if !owner_authorized { fail ProviderGateError.OwnerAuthorizationMissing }
     if !access_verified { fail ProviderGateError.ProviderAccessUnverified }
+}
+
+pub fn require_session_status(live_enabled: bool) fails { ProviderGateError } {
+    if !live_enabled { fail ProviderGateError.LiveDisabled }
+    if !OWNER_AUTHORIZED { fail ProviderGateError.OwnerAuthorizationMissing }
 }
 
 pub fn require_live(live_enabled: bool) fails { ProviderGateError } {

@@ -51,7 +51,7 @@ assert_no_canary() {
 }
 
 write_config file false
-printf '%s' 'ory_session_test=synthetic-auth-lifecycle-canary' > "$expected"
+printf '%s' 'ory_session_stoiccohens510ht9xek=synthetic-auth-lifecycle-canary' > "$expected"
 chmod 600 "$expected"
 printf '%s\n' 'ory_session_test=synthetic-auth-lifecycle-canary' > "$input"
 chmod 600 "$input"
@@ -76,7 +76,7 @@ while ! grep -q 'Humble session cookie' "$output"; do
     exit 1
   fi
 done
-printf '%s\n' 'ory_session_test=synthetic-auth-lifecycle-canary' >&3
+printf '%s\n' 'synthetic-auth-lifecycle-canary' >&3
 exec 3>&-
 wait "$pty_pid"
 out=$(cat "$output")
@@ -98,7 +98,7 @@ out=$(HOME="$tmp" XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth updat
 assert_no_canary "$out"
 cmp -s "$credential" "$expected"
 
-printf '%s\n%s\n' 'ory_session_test=invalid-multiline' 'second=value' > "$input"
+printf '%s\n%s\n' 'ory_session_test=synthetic-auth-update-canary' 'second=value' > "$input"
 set +e
 HOME="$tmp" XDG_CONFIG_HOME="$xdg" "$binary" --config "$config" auth update < "$input" >"$output" 2>"$error"
 status=$?

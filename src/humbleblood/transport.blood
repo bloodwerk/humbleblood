@@ -85,6 +85,7 @@ pub struct CurlTransport {
 pub struct FakeTransport {
     expected_method: HttpMethod,
     expected_url: str,
+    expected_use_session: bool,
     response: HttpResponse,
 }
 
@@ -158,8 +159,8 @@ priv fn new_curl_transport(move policy: TransportPolicy) -> CurlTransport {
     CurlTransport { policy, last_started_ns: .None }
 }
 
-priv fn fake_transport(method: HttpMethod, move url: str, move response: HttpResponse) -> FakeTransport {
-    FakeTransport { expected_method: method, expected_url: url, response }
+priv fn fake_transport(method: HttpMethod, move url: str, expected_use_session: bool, move response: HttpResponse) -> FakeTransport {
+    FakeTransport { expected_method: method, expected_url: url, expected_use_session, response }
 }
 
 priv fn copy_response(response: view HttpResponse) -> HttpResponse {
@@ -169,7 +170,7 @@ priv fn copy_response(response: view HttpResponse) -> HttpResponse {
 }
 
 priv fn fake_send(fake: view FakeTransport, request: view HttpRequest) -> HttpResponse fails { TransportError } {
-    if request.method != fake.expected_method || request.url != fake.expected_url { fail TransportError.InvalidRequest }
+    if request.method != fake.expected_method || request.url != fake.expected_url || request.use_session != fake.expected_use_session { fail TransportError.InvalidRequest }
     copy_response(fake.response)
 }
 

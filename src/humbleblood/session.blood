@@ -1,11 +1,17 @@
 namespace humbleblood
 
 const MAX_SESSION_COOKIE_BYTES: u64 = 4096u64
-const SESSION_COOKIE_PROMPT: str = "Humble session cookie (input hidden): "
+const DEFAULT_SESSION_COOKIE_NAME: str = "ory_session_stoiccohens510ht9xek"
+const SESSION_COOKIE_PROMPT: str = "Humble session cookie (raw value or ory_session_*=value, input hidden): "
 
 @derive(std.Eq, Copy)
 pub enum SessionError {
     InvalidCookie,
+    EmptyInput,
+    MalformedInput,
+    UnsupportedCookieName,
+    AmbiguousInput,
+    InvalidInputFormat,
     InputTooLarge,
 }
 
@@ -45,8 +51,72 @@ pub fn parse_session_cookie(input: [u8]) -> SessionCookie fails { SessionError }
     SessionCookie { name, value }
 }
 
-priv fn parse_session_input(input: [u8]) -> SessionCookie fails { SessionError } {
+priv fn valid_cookie_pair_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0u64..name.len() {
+        let byte: u8 = name.byte(i)
+        if !((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_' || byte == '-' || byte == '.') { return false }
+    }
+    true
+}
+
+priv fn input_starts_with_ascii(input: [u8], prefix: str) -> bool {
+    if input.len() < prefix.len() { return false }
+    for i in 0u64..prefix.len() {
+        let byte: u8 = input[i]
+        let lower: u8 = if byte >= 'A' && byte <= 'Z' { byte + 32u8 } else { byte }
+        if lower != prefix.byte(i) { return false }
+    }
+    true
+}
+
+priv fn input_has_byte(input: [u8], wanted: u8) -> bool {
+    for byte in input { if byte == wanted { return true } }
+    false
+}
+
+priv fn input_pair_name(input: [u8]) -> Option<str> {
+    for i in 0u64..input.len() {
+        if input[i] == '=' {
+            let name: str = try { std.text.from_utf8_slice(input[0u64..i])? } catch { std.Malformed { .. } => return .None }
+            if valid_cookie_pair_name(name) { return Option.Some(name) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn raw_session_cookie(move name: str, value: [u8]) -> SessionCookie fails { SessionError } {
+    if !valid_session_name(name) { fail SessionError.UnsupportedCookieName }
+    if value.is_empty() { fail SessionError.EmptyInput }
+    if name.len() >= MAX_SESSION_COOKIE_BYTES || value.len() > MAX_SESSION_COOKIE_BYTES - name.len() - 1u64 { fail SessionError.InputTooLarge }
+    for byte in value { if !valid_cookie_octet(byte) { fail SessionError.MalformedInput } }
+    let encoded: std.bytes.Bytes = std.bytes.Bytes.with_capacity(value.len())
+    encoded.push_bytes(value)
+    SessionCookie { name, value: encoded }
+}
+
+priv fn pair_session_cookie(input: [u8]) -> SessionCookie fails { SessionError } {
+    if input.is_empty() { fail SessionError.EmptyInput }
+    let name: Option<str> = input_pair_name(input)
+    let .Some(name) = name else { fail SessionError.UnsupportedCookieName }
+    if name.len() + 1u64 == input.len() { fail SessionError.EmptyInput }
+    if !valid_session_name(name) { fail SessionError.UnsupportedCookieName }
+    try { parse_session_cookie(input)? } catch {
+        SessionError.InvalidCookie => fail SessionError.MalformedInput,
+        SessionError.InputTooLarge => fail SessionError.InputTooLarge,
+        SessionError.EmptyInput => fail SessionError.EmptyInput,
+        SessionError.MalformedInput => fail SessionError.MalformedInput,
+        SessionError.UnsupportedCookieName => fail SessionError.UnsupportedCookieName,
+        SessionError.AmbiguousInput => fail SessionError.AmbiguousInput,
+        SessionError.InvalidInputFormat => fail SessionError.InvalidInputFormat,
+    }
+}
+
+priv fn parse_session_input_with_options(input: [u8], input_format: str, cookie_name: Option<str>) -> SessionCookie fails { SessionError } {
     if input.len() > MAX_SESSION_COOKIE_BYTES { fail SessionError.InputTooLarge }
+    if input_format != "auto" && input_format != "raw" && input_format != "pair" { fail SessionError.InvalidInputFormat }
+    if cookie_name is .Some(name) && !valid_session_name(name) { fail SessionError.UnsupportedCookieName }
     let end: u64 = input.len()
     if end > 0u64 && input[end - 1u64] == '\n' {
         end -= 1u64
@@ -54,9 +124,36 @@ priv fn parse_session_input(input: [u8]) -> SessionCookie fails { SessionError }
     } else if end > 0u64 && input[end - 1u64] == '\r' {
         end -= 1u64
     }
-    if end == 0u64 { fail SessionError.InvalidCookie }
-    for i in 0u64..end { if input[i] == '\n' || input[i] == '\r' { fail SessionError.InvalidCookie } }
-    parse_session_cookie(input[0u64..end])?
+    if end == 0u64 { fail SessionError.EmptyInput }
+    let value: [u8] = input[0u64..end]
+    for byte in value { if byte == '\n' || byte == '\r' { fail SessionError.MalformedInput } }
+    if input_starts_with_ascii(value, "cookie:") || input_starts_with_ascii(value, "set-cookie:") || input_has_byte(value, ';') { fail SessionError.MalformedInput }
+    if input_format == "pair" {
+        let cookie: SessionCookie = pair_session_cookie(value)?
+        if cookie_name is .Some(expected) && cookie.name != expected {
+            clear_session_cookie(move cookie)
+            fail SessionError.UnsupportedCookieName
+        }
+        return cookie
+    }
+    if input_format == "raw" {
+        let name: str = cookie_name.clone().unwrap_or(DEFAULT_SESSION_COOKIE_NAME.clone())
+        if input_pair_name(value) is .Some(pair_name) {
+            if pair_name == "_simpleauth_sess" || (valid_session_name(pair_name) && pair_name != name) { fail SessionError.UnsupportedCookieName }
+        }
+        return raw_session_cookie(name, value)?
+    }
+    if cookie_name is .Some(_) { fail SessionError.InvalidInputFormat }
+    if input_pair_name(value) is .Some(pair_name) {
+        if !valid_session_name(pair_name) { fail SessionError.UnsupportedCookieName }
+        return pair_session_cookie(value)?
+    }
+    if input_has_byte(value, '=') { fail SessionError.AmbiguousInput }
+    raw_session_cookie(DEFAULT_SESSION_COOKIE_NAME.clone(), value)?
+}
+
+priv fn parse_session_input(input: [u8]) -> SessionCookie fails { SessionError } {
+    parse_session_input_with_options(input, "auto", .None)?
 }
 
 priv fn read_bounded_session_input() -> std.bytes.Bytes needs { std.sys.Stdio } fails { std.sys.IoError, SessionError } {
@@ -83,14 +180,14 @@ priv fn read_bounded_session_input() -> std.bytes.Bytes needs { std.sys.Stdio } 
     }
 }
 
-pub fn read_session_cookie() -> SessionCookie needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, SessionError } {
+pub fn read_session_cookie(input_format: str, cookie_name: Option<str>) -> SessionCookie needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError, SessionError } {
     let input: std.bytes.Bytes = if std.sys.Stdio.is_tty(0i32) {
         std.sys.Tty.prompt_no_echo(SESSION_COOKIE_PROMPT, MAX_SESSION_COOKIE_BYTES)?
     } else {
         read_bounded_session_input()?
     }
     defer input.zeroize()
-    parse_session_input(input.view_of())?
+    parse_session_input_with_options(input.view_of(), input_format, cookie_name)?
 }
 
 pub fn clear_session_cookie(move cookie: SessionCookie) {

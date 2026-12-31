@@ -32,7 +32,7 @@
 - Keyring storage remains unavailable, never a fallback. File storage is only usable when explicitly selected; session-only mode remains available. The file backend stores plaintext and provides filesystem access control, not encryption.
 
 ## Pending gates
-M5 provider authorization and access evidence remain unresolved. Keep live disabled, keep `auth test` blocked, and do not claim functional live integration. Retain the Blood `std.crypto` security caveat and report native filesystem limits.
+M5 provider authorization was recorded, but provider-access evidence remains unresolved. Keep broad live provider actions disabled and do not claim functional live integration. The fixed session-status client and `auth test` are narrowly gated by explicit `network.live_enabled` plus owner authorization; no live credential or request was available in this implementation run. Retain the Blood `std.crypto` security caveat and report native filesystem limits.
 
 ## M5 authorization decision
 
@@ -41,4 +41,4 @@ M5 provider authorization and access evidence remain unresolved. Keep live disab
 - Stop conditions: stop immediately on any denial (401/403/login redirect/logged-out marker), challenge, CAPTCHA/MFA, rate-limit, protocol/schema mismatch, unexpected host, or TLS failure. No retries around denials, no challenge solving, no account mutation. Signed URLs and expiry stay in memory only.
 - Evidence rule: record only safe summaries and counts. No secret, cookie, signed URL, raw authenticated response, or account metadata appears in artifacts, journals, logs, or exports.
 - Interface caveat: the parser and endpoints are based on the pinned upstream source review, not a verified live provider-permitted interface. The run will stop on any shape mismatch and report it rather than work around it.
-- Status as of this record: BLOCKED before execution. No session credential is stored (`credentials/session.cookie` is absent) and the cookie must arrive through protected input only. The owner must run `humbleblood auth login` (hidden prompt) against an isolated `XDG_CONFIG_HOME` to supply it. No provider request has been made.
+- Status: the initial record was blocked before execution because no session credential was stored (`credentials/session.cookie` was absent). The P0 session-status client and `auth login --verify`/`auth test` are now implemented with synthetic coverage. This implementation run still had no credential and made no provider request. To perform the authorized P0 smoke, the owner must use a protected local prompt with `auth.storage = "file"` and `network.live_enabled = true`, preferably under an isolated `XDG_CONFIG_HOME`; never provide the cookie in chat, argv, or environment. The broader provider gate remains closed pending separate format evidence.

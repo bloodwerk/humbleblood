@@ -1,0 +1,128 @@
+namespace humbleblood
+
+const SESSION_STATUS_HOST: str = "www.humblebundle.com"
+const SESSION_STATUS_PATH: str = "/api/auth/session-status"
+const MAX_SESSION_STATUS_BYTES: u64 = 65536u64
+const MAX_SESSION_STATUS_JSON_DEPTH: u64 = 16u64
+const MAX_SESSION_RETRY_AFTER_SECONDS: u64 = 3600u64
+
+@derive(std.Eq, Copy)
+pub enum SessionVerification {
+    Authenticated,
+    Rejected,
+    AccessDenied,
+    RateLimited { retry_after_seconds: Option<u64> },
+    Unavailable,
+    UnexpectedResponse,
+}
+
+@derive(std.Eq, Copy)
+priv enum SessionClientFailure {
+    Unavailable,
+    UnexpectedResponse,
+}
+
+priv enum SessionClientTransport {
+    Curl { transport: CurlTransport },
+    Fake { transport: FakeTransport },
+}
+
+priv fn session_status_policy() -> TransportPolicy {
+    let hosts: Vec<str> = Vec.new<str>()
+    hosts.push(SESSION_STATUS_HOST.clone())
+    TransportPolicy {
+        allowed_https_hosts: hosts,
+        session_host: Option.Some(SESSION_STATUS_HOST),
+        allow_loopback_http: false,
+        connect_timeout_seconds: 15u64,
+        request_timeout_seconds: 60u64,
+        max_response_bytes: MAX_SESSION_STATUS_BYTES,
+        min_interval_ns: DEFAULT_MIN_REQUEST_INTERVAL_NS,
+    }
+}
+
+priv fn session_status_request() -> HttpRequest {
+    let headers: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    headers.push(HttpHeader { name: "Accept", value: "application/json" })
+    HttpRequest {
+        method: .Get,
+        url: "https://${SESSION_STATUS_HOST}${SESSION_STATUS_PATH}",
+        headers,
+        body: .None,
+        use_session: true,
+    }
+}
+
+priv fn bounded_session_retry_after(response: view HttpResponse) -> Option<u64> {
+    let .Some(seconds) = retry_after_seconds(response) else { return .None }
+    if seconds > MAX_SESSION_RETRY_AFTER_SECONDS { return .None }
+    Option.Some(seconds)
+}
+
+priv fn session_status_from_response(response: view HttpResponse) -> SessionVerification {
+    if response.status == 401u16 { return .Rejected }
+    if response.status == 403u16 { return .AccessDenied }
+    if response.status == 429u16 { return SessionVerification.RateLimited { retry_after_seconds: bounded_session_retry_after(response) } }
+    if response.status >= 500u16 && response.status <= 599u16 { return .Unavailable }
+    if response.status >= 300u16 && response.status <= 399u16 {
+        if response_disposition(response) == .LoginRedirect { return .Rejected }
+        return .UnexpectedResponse
+    }
+    if response.status < 200u16 || response.status >= 300u16 { return .UnexpectedResponse }
+    if response.body.len() > MAX_SESSION_STATUS_BYTES { return .UnexpectedResponse }
+    let .Some(content_type) = response_header(response, "content-type") else { return .UnexpectedResponse }
+    let lower: str = std.text.ascii_lower_str(content_type)
+    let media_end: u64 = try { std.text.find(lower, ";")? } catch { std.NotFound { .. } => lower.len() }
+    if lower[0u64..media_end].trim() != "application/json" { return .UnexpectedResponse }
+    let bytes: Vec<u8> = std.bytes.of_str(response.body)
+    let parsed: Result<std.json.Value, std.json.Bad> = try { std.json.decode_value_bytes(bytes.view_of(), MAX_SESSION_STATUS_JSON_DEPTH)? }
+    let root: std.json.Value = match move parsed {
+        .Ok(value) => value,
+        .Err(_) => return .UnexpectedResponse,
+    }
+    if !root.is_object() || field_count(root, "status") != 1u64 { return .UnexpectedResponse }
+    let .Some(status_node) = root.get_view("status") else { return .UnexpectedResponse }
+    let .Some(status) = status_node.as_str() else { return .UnexpectedResponse }
+    if status == "authenticated" { return .Authenticated }
+    if status == "anonymous" { return .Rejected }
+    .UnexpectedResponse
+}
+
+priv fn session_client_send(move transport: SessionClientTransport, policy: view TransportPolicy, request: view HttpRequest, cookie: view SessionCookie) -> HttpResponse needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError, TransportError } {
+    validate_request(request, policy, Option.Some(cookie))?
+    match move transport {
+        .Curl { transport: curl } => curl_send(mut curl, request, Option.Some(cookie))?,
+        .Fake { transport: fake } => fake_send(fake, request)?,
+    }
+}
+
+priv fn verify_session_with_transport(move transport: SessionClientTransport, policy: view TransportPolicy, cookie: view SessionCookie) -> SessionVerification needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError, TransportError } {
+    let request: HttpRequest = session_status_request()
+    let response: HttpResponse = session_client_send(move transport, policy, request, cookie)?
+    session_status_from_response(response)
+}
+
+pub fn verify_session(live_enabled: bool, cookie: view SessionCookie) -> SessionVerification needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { ProviderGateError } {
+    require_session_status(live_enabled)?
+    let policy: TransportPolicy = session_status_policy()
+    let transport: SessionClientTransport = SessionClientTransport.Curl { transport: new_curl_transport(policy.clone()) }
+    let verified: Result<SessionVerification, SessionClientFailure> = try { .Ok(verify_session_with_transport(move transport, policy, cookie)?) } catch {
+        std.sys.IoError { .. } => .Err(SessionClientFailure.Unavailable),
+        TransportError.CurlUnavailable => .Err(SessionClientFailure.Unavailable),
+        TransportError.CurlFailed => .Err(SessionClientFailure.Unavailable),
+        TransportError.Timeout => .Err(SessionClientFailure.Unavailable),
+        TransportError.InvalidRequest => .Err(SessionClientFailure.UnexpectedResponse),
+        TransportError.InvalidUrl => .Err(SessionClientFailure.UnexpectedResponse),
+        TransportError.UnapprovedHost => .Err(SessionClientFailure.UnexpectedResponse),
+        TransportError.SessionHostMismatch => .Err(SessionClientFailure.UnexpectedResponse),
+        TransportError.MissingSession => .Err(SessionClientFailure.UnexpectedResponse),
+        TransportError.MalformedResponse => .Err(SessionClientFailure.UnexpectedResponse),
+        TransportError.MalformedStatus => .Err(SessionClientFailure.UnexpectedResponse),
+        TransportError.ResponseTooLarge => .Err(SessionClientFailure.UnexpectedResponse),
+    }
+    match move verified {
+        .Ok(status) => status,
+        .Err(SessionClientFailure.Unavailable) => .Unavailable,
+        .Err(SessionClientFailure.UnexpectedResponse) => .UnexpectedResponse,
+    }
+}

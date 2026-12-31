@@ -11,9 +11,30 @@ test "provider gate requires live opt-in, owner authorization and verified acces
     assert gate_error_is(true, true, false, .ProviderAccessUnverified)
 }
 
-test "authorized live gate opens with live enabled and stays closed when disabled" {
-    let open_ok: bool = try { require_live(true)?; true } catch { _ => false }
-    assert open_ok
-    let disabled: bool = try { require_live(false)?; false } catch { ProviderGateError.LiveDisabled => true, _ => false }
+test "live gate remains closed until provider access is verified" {
+    let unverified: bool = try { require_live(true)?; false } catch {
+        ProviderGateError.LiveDisabled => false,
+        ProviderGateError.OwnerAuthorizationMissing => false,
+        ProviderGateError.ProviderAccessUnverified => true,
+        ProviderGateError.AdapterUnavailable => false,
+    }
+    assert unverified
+    let disabled: bool = try { require_live(false)?; false } catch {
+        ProviderGateError.LiveDisabled => true,
+        ProviderGateError.OwnerAuthorizationMissing => false,
+        ProviderGateError.ProviderAccessUnverified => false,
+        ProviderGateError.AdapterUnavailable => false,
+    }
     assert disabled
+}
+
+test "bounded session status gate opens under authorization while broader access stays blocked" {
+    let session_allowed: bool = try { require_session_status(true)?; true } catch {
+        ProviderGateError.LiveDisabled => false,
+        ProviderGateError.OwnerAuthorizationMissing => false,
+        ProviderGateError.ProviderAccessUnverified => false,
+        ProviderGateError.AdapterUnavailable => false,
+    }
+    assert session_allowed
+    assert gate_error_is(true, true, false, .ProviderAccessUnverified)
 }
