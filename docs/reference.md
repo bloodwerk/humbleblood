@@ -23,15 +23,15 @@ Treat the fields above as observed only at this commit. `docs/protocol.md` and s
 
 ## Blood toolchain
 
-The owner selected the already-installed Blood `0.0.28` instead of brief candidate `0.0.26`; this approved deviation is recorded in Taskledger. Pin project work to `0.0.28`.
+The project migrated from Blood `0.0.28` to `0.0.30`; pin project work to `0.0.30`. The original owner-approved `0.0.28` selection instead of brief candidate `0.0.26` is recorded in Taskledger.
 
-- Installed executable: `/nix/store/hlzgkqv93xs4s8shyc8riidsz2xifnzz-blood-0.0.28/bin/blood`.
-- `blood --version`: `blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`.
-- SHA-256 of installed executable: `b388c320e2bcb61fa9efd6e1bf86d38168d32baa7729313921160fc2c1800999`.
-- Public upstream tag `v0.0.28` resolves to source commit `c3b7430d145ebedb7248e0b92a86780d14c8c211`. Its GitHub release is published and includes Linux x86_64, Linux arm64, macOS arm64, and Windows x86_64 assets plus `SHA256SUMS.txt`.
-- Downloaded the Linux x86_64 release archive to a temporary review directory and verified it against the published checksum: `6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b`. This did not replace the Nix-installed compiler.
-- `blood toolchain list` reported no additional toolchains. The host is Linux x86_64 under WSL2, with Clang 21.1.8. Windows PowerShell 5.1 is reachable; this alone is not proof of a Windows Blood compiler or native application test.
-- Read the v0.0.28 tag's `docs/guide/{language,packages,effects,bytes,testing}.md`, `std/sys/README.md`, and filesystem/process service definitions, and checked the installed compiler's actual `--help`, `blood guide packages`, and `blood guide effects`. The installed agent Blood skill was also read. The skill file stored in the upstream v0.0.28 tag says its syntax snapshot matches v0.0.27, so use v0.0.28 compiler probes and tagged docs to settle any version-sensitive behavior.
+- Installed executable: `/nix/store/hl0b3fc12knkypbpvag7ixm0i98kd3qa-blood-0.0.30/bin/blood`.
+- `blood --version`: `blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`.
+- SHA-256 of installed executable: `dac8283d98ceaaad1afec050c03a2bcf7944261bfdda198965f829f26b286084`.
+- `package.lock` pins `toml` to `refs/tags/v0.0.30` at source commit `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`.
+- Linux x86_64 release archive checksum used by CI: `634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab`.
+- The host is Linux x86_64 under WSL2, with Clang 21.1.8. Windows PowerShell 5.1 is reachable; this alone is not proof of a Windows Blood compiler or native application test.
+- The 0.0.30 migration was applied with `blood rewrite --to 0.0.30 --from 0.0.28`. The only migration note was for `std.sys.Tty.prompt_no_echo`, which still receives the host descriptor 0 with the project's SystemStdio and Tty.Live layers. `blood check`, `blood lint`, and `blood test --all-reaching` pass.
 - Blood's package model is one `package.blood`, with `workspace.blood` for multiple packages; it supports native `std.sys.Fs`, `std.sys.Process`, JSON, bytes, test layers, and package-level toolchain pinning. Exact presence in source is not proof that each required behavior is safe or portable. M0 probes must settle argv/stdin separation, streaming, cancellation, private files, hashing, atomic replacement, clocks, TOML/SQLite choice, and native target support before architecture relies on them.
 
 The Blood skill states that `std.crypto` is unaudited and not for production. The user selected it for incremental SHA-256 in this experimental MVP, with GNU `md5sum` invoked directly through Blood only when publisher MD5 verification is needed. The 64 MiB `md5sum` probe passed through `std.sys.Process` on a path with spaces and Unicode. This is not a production safety claim; `md5sum` remains a Linux runtime dependency.

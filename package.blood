@@ -2,7 +2,7 @@ Package {
     name: "humbleblood"
     src: "src"
     entry: "humbleblood.main"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Clock, .Env, .Fs, .Process, .Stdio, .Tty]
     ffi: Ffi {}
     deps: [Dep { name: "toml", source: .Blood }]

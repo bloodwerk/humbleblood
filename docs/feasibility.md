@@ -4,11 +4,11 @@ Scope is user-approved Linux x64 only, tested on NixOS WSL2. Native Windows x64,
 
 ## Pinned toolchain and local setup
 
-The project uses the owner-approved Blood v0.0.28. The version, source tag, installed binary digest, and verified Linux release archive checksum are recorded in [reference.md](reference.md). The probe package pins `toolchain: "0.0.28"` in `probes/package.blood`.
+The project uses the owner-approved Blood v0.0.30, migrated from the original v0.0.28 baseline. The version, installed binary digest, and verified Linux release archive checksum are recorded in [reference.md](reference.md). The probe package pins `toolchain: "0.0.30"` in `probes/package.blood`.
 
 The tested host is NixOS 26.05 (Yarara) on WSL2, Linux x86_64, kernel `6.18.33.2-microsoft-standard-WSL2`. Installed tools were:
 
-- Blood 0.0.28, executable under `/nix/store`, reporting `blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)`.
+- Blood 0.0.30, executable under `/nix/store`, reporting `blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)`.
 - Nix 2.34.9.
 - Clang 21.1.8, target `x86_64-unknown-linux-gnu`, through the Nix clang wrapper.
 - GNU ld 2.46.
@@ -17,7 +17,7 @@ The tested host is NixOS 26.05 (Yarara) on WSL2, Linux x86_64, kernel `6.18.33.2
 
 `blood toolchain list` reports `no toolchains installed`. The installed compiler nevertheless passed `blood check`, `blood test`, and `blood build` for the pinned probe package. The built probe is an ELF x86_64 executable whose interpreter and `libc.so.6` resolve into the Nix store at glibc 2.42. Do not assume the executable or the upstream release archive runs unchanged outside this NixOS environment.
 
-This checkout has no `flake.nix` or `shell.nix`. The documented local setup is to use the Nix-managed Blood v0.0.28 and make the listed Clang, curl, and Python commands available on `PATH`, then run the commands below from `probes/`. This is a version-checked setup description, not a portable pinned dev shell. A pinned development shell belongs in later packaging work.
+This checkout has no `flake.nix` or `shell.nix`. The documented local setup is to use the Nix-managed Blood v0.0.30 and make the listed Clang, curl, and Python commands available on `PATH`, then run the commands below from `probes/`. This is a version-checked setup description, not a portable pinned dev shell. A pinned development shell belongs in later packaging work.
 
 The installed compiler's `blood --help` and `blood build --help` were checked. The latter exposes `--target`; the compiler lists `windows-x64`, `linux-arm64`, and `android-arm64` as target names. Package commands used here are `blood check`, `blood test`, and `blood build`.
 
@@ -64,7 +64,7 @@ The user approved narrowing this MVP to Linux x64 under NixOS WSL2; the implemen
 
 A cross-target attempt from WSL is not a native Windows test. `blood build --target windows-x64` failed in the Nix-wrapped compiler with `clang: error: unsupported option '-fPIC' for target 'x86_64-pc-windows-msvc'`. No Windows binary was produced, and no Windows tests ran. Windows paths with spaces and Unicode, process cancellation, curl stdin isolation, and ACL behavior remain unverified.
 
-Blood v0.0.28's `Fs.create_dir_mode` implementation calls `win_mkdir` on Windows and does not apply the requested POSIX mode. The Linux probe's `0700` result therefore does not establish a private Windows directory. No Windows ACL verification was possible. Keep credentials session-only and do not claim Windows private-file guarantees until a native probe verifies the inherited or explicitly set ACLs.
+At Blood v0.0.28 (the original M0 review), `Fs.create_dir_mode` called `win_mkdir` on Windows and did not apply the requested POSIX mode; this was not re-verified on v0.0.30. The Linux probe's `0700` result therefore does not establish a private Windows directory. No Windows ACL verification was possible. Keep credentials session-only and do not claim Windows private-file guarantees until a native probe verifies the inherited or explicitly set ACLs.
 
 ## ARM64 investigations
 

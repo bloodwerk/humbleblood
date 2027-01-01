@@ -86,7 +86,7 @@ of space keeps the last checkpointed prefix intact; free space and rerun. The `m
 quarantine under each transfer directory can be deleted manually once inspected.
 
 ### Toolchain updates
-The project pins Blood `0.0.28` (`package.blood`, CI). Updating the toolchain is an
+The project pins Blood `0.0.30` (`package.blood`, CI). Updating the toolchain is an
 explicit task: bump the pin, run the full suite and packaging smoke, and record the
 deviation and evidence in the task ledger.
 

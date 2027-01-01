@@ -20,7 +20,7 @@ cd "$root"
 for tool in blood curl md5sum sha256sum tar gzip; do
     command -v "$tool" >/dev/null || { echo "missing required tool: $tool" >&2; exit 2; }
 done
-blood --version | grep -q "0\.0\.28" || { echo "pinned toolchain is Blood 0.0.28, found: $(blood --version)" >&2; exit 2; }
+blood --version | grep -q "0\.0\.30" || { echo "pinned toolchain is Blood 0.0.30, found: $(blood --version)" >&2; exit 2; }
 
 for required in LICENSE THIRD_PARTY_NOTICES.md README.md; do
     [ -f "$required" ] || { echo "missing required release file: $required" >&2; exit 2; }

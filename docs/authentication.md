@@ -38,7 +38,7 @@ Session cookies expire and may be invalidated by the provider. Rotate them with 
 Blood's `std.crypto` is unaudited and pre-alpha. The current credential-store path does not use it. Memory clearing is best effort; the process, operating system, filesystem, swap, and backups can retain data beyond application-level zeroization.
 
 The loopback-only network-namespace gate (`scripts/netns-test.sh`) skips the credential file-ownership tests (tagged `userns`) because a root-mapped user namespace cannot represent real-root ownership of path components such as `/` and `/home`. Those tests make no network calls and run in the standard suite.
-This implementation is scoped to Linux x86_64 on NixOS WSL2 and Blood 0.0.28. Live access remains disabled by default. M5 records bounded owner authorization, and the owner reported a successful session-status check on 2027-01-01. Broad provider access is not verified, and no library, discovery, signing, or download request has been made. See `docs/security.md` for the overall security posture.
+This implementation is scoped to Linux x86_64 on NixOS WSL2 and Blood 0.0.30. Live access remains disabled by default. M5 records bounded owner authorization, and the owner reported a successful session-status check on 2027-01-01. Broad provider access is not verified, and no library, discovery, signing, or download request has been made. See `docs/security.md` for the overall security posture.
 
 ## Troubleshooting and provider drift
 

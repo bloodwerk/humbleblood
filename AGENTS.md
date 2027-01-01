@@ -9,7 +9,7 @@ authorization.
 
 ## Build and test
 
-Toolchain: Blood 0.0.28 (pinned in `package.blood` and `.github/workflows/ci.yml`).
+Toolchain: Blood 0.0.30 (pinned in `package.blood` and `.github/workflows/ci.yml`).
 
 ```
 blood check                     # type and effect checking

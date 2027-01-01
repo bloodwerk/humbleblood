@@ -18,7 +18,7 @@ and exports sanitized portable metadata.
 
 ## Build
 
-Requires Blood 0.0.28 plus `curl` and `md5sum` at runtime.
+Requires Blood 0.0.30 plus `curl` and `md5sum` at runtime.
 
 ```
 blood test --all-reaching

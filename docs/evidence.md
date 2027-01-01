@@ -11,7 +11,7 @@ recorded evidence for task-0004. Check IDs refer to taskledger-managed command r
 | Windows x64 | **Waived for the MVP** by owner decision. Not tested, not claimed |
 | Linux ARM64, macOS, Android/Termux | Out of scope. Probe attempts failed and are recorded in `docs/feasibility.md` |
 
-Compiler: Blood 0.0.28 (pinned). All tests use synthetic inputs, fake credentials, and
+Compiler: Blood 0.0.30 (pinned). All tests use synthetic inputs, fake credentials, and
 mock or loopback transports. The loopback fixture is bound to `127.0.0.1`; the netns
 suite runs with only loopback available. CI remains offline with respect to Humble.
 
