@@ -1,10 +1,9 @@
 # Milestone evidence and acceptance reconciliation
 
-This document audits the implementation brief's section 12 (testing strategy), section 13
-(CI and packaging), and section 14 (milestones and acceptance gates) against recorded
-evidence. Check IDs refer to taskledger-managed command records.
+This document reconciles the implementation brief's testing and delivery gates with
+recorded evidence for task-0004. Check IDs refer to taskledger-managed command records.
 
-## Targets
+## Targets and toolchain
 
 | Target | Status |
 | --- | --- |
@@ -12,130 +11,160 @@ evidence. Check IDs refer to taskledger-managed command records.
 | Windows x64 | **Waived for the MVP** by owner decision. Not tested, not claimed |
 | Linux ARM64, macOS, Android/Termux | Out of scope. Probe attempts failed and are recorded in `docs/feasibility.md` |
 
-Compiler: Blood 0.0.28 (pinned; release checksum verified in `docs/reference.md`).
-Commands used: `blood check`, `blood lint` (0 findings required), `blood test
---all-reaching`, `blood build --release`, `bash scripts/netns-test.sh`,
-`bash scripts/package.sh`, `bash scripts/smoke.sh`.
+Compiler: Blood 0.0.28 (pinned). All tests use synthetic inputs, fake credentials, and
+mock or loopback transports. The loopback fixture is bound to `127.0.0.1`; the netns
+suite runs with only loopback available. CI remains offline with respect to Humble.
 
-## Section 12 acceptance matrix
+## Live-validation status
 
-All test evidence is synthetic. The loopback HTTP fixture is a test-only Python
-dependency (`transport_tests.blood`), bound to `127.0.0.1` on an ephemeral port, with
-no real account data. The full suite runs inside a network namespace with loopback only
-(`scripts/netns-test.sh`), so unexpected network use fails the build.
+Recorded owner authorization permits bounded validation, but only the fixed-origin
+session-status check has live evidence:
 
-| Area | Required cases | Coverage | Status |
+- On 2027-01-01 the owner reported that `./humbleblood auth login --verify` returned
+  authenticated and stored the credential, and that `./humbleblood auth test` returned
+  authenticated. Only these safe statuses were recorded.
+- No live library, purchase-detail, discovery, signing, or download request has been
+  made. No raw authenticated page, cookie, signed URL, or account metadata is recorded.
+- Session-status success does not establish library, purchase, signing, or download
+  compatibility. The signing request shape also remains unresolved between the observed
+  purchase-page route and the brief's content-route description.
+- The broader provider gate remains closed. `library sync` without `--dry-run` and
+  `download run` stop at the gate before any network request.
+
+## Supported commands
+
+Offline commands read or update local state only: `init`, `import`, `verify`, `status`,
+`library list`, `library show`, `library status`, `library search`,
+`library sync --dry-run`, `download plan`, `download status`, `backup --dry-run`,
+`export`, `doctor`, and `auth login`, `auth update`, `auth status`, `auth logout`
+without `--verify`.
+
+Provider-facing checks require `network.live_enabled = true` and the recorded owner
+authorization: `auth login --verify` and `auth test` contact only the fixed-origin
+session-status endpoint. Normal `library sync`, `backup` without `--dry-run`,
+`download run`, and all live discovery, signing, or transfer paths remain fail-closed.
+
+## Section 10 gate matrix
+
+| Gate | Required evidence | Coverage | Status |
 | --- | --- | --- | --- |
-| Parser | escaped strings, split chunks, malformed frames, missing fields, duplicates, unknown types, depth/size bounds | `protocol_tests.blood`: split chunks and escaped Unicode, chunk types and escaped payloads, absent RSC vs malformed chunk vs unsupported shapes, missing fields/unsafe hrefs/conflicting duplicates, HTML and depth bounds, unknown entitlement/platform/file types ignored, invalid checksums and unsafe file keys rejected | Covered |
-| Auth | valid fixture, expired session, login redirect, challenge, no secret in logs/argv | `session_tests.blood` (valid cookie, bounded input, control/multiline rejection); `transport_tests.blood` (login redirect classification, argv carries policy only, session travels via stdin config, body/headers never echo the secret); `discovery_tests.blood` (logged-out marker terminal raw and escaped, 401/403 denial terminal before any download) | Covered except live challenge/bot-check shapes; the policy treats them as terminal 403 and the stop behavior is tested |
-| Signing | valid mapping, ambiguous action, stale action, missing file, expiry, unapproved CDN, no cookie forwarding | `signing_tests.blood` (exact nested mapping, duplicate-id tolerance, ambiguous action ids, denial/conflict/wrong-shape/bad-expiry replies, missing file and ambiguous file selection, request shape, cache expiry and clearing); `discovery_tests.blood` (stale action rediscovered once with asserted new id, second stale reply stops, unapproved CDN fails closed before download, signing POST carries session while CDN GET does not) | Covered |
-| HTTP | timeout, 429 Retry-After, 5xx, 401/403 stop, redirect validation, TLS failure, cancellation | `transport_tests.blood` (slow loopback server timeout classified `TransportError.Timeout` and never an empty success, status classes for 401/403/429/5xx, numeric `Retry-After` parsing, login redirect validation, fake-time pacing); `probes/probes_tests.blood` (child abort/cancellation reaping); `transfer_tests.blood` (cancelled response preserves a validator-backed partial) | Covered except TLS failure: the host policy forbids local TLS endpoints, so no offline fixture exists; a TLS failure maps to the same fail-closed curl-error path as other transport failures and needs live evidence |
-| Resume | correct 206, wrong range, 200 fallback, 416, changed validator, truncated segment | `transfer_tests.blood`: validated prefix resume over 206, wrong-range and changed-validator rejection, full 200 fallback after validator change, 416 completion of a full partial, prefix-hash reconciliation that truncates uncheckpointed bytes and discards tampered or short partials | Covered |
-| Integrity | hex/base64 MD5, invalid hash, wrong size, wrong checksum, no publisher hash, local tampering | `probes/probes_tests.blood` (MD5 vector, base64 canonical padding); `protocol_tests.blood` (hex/base64 MD5 normalization, invalid checksums refused); `transfer_tests.blood` (publisher MD5 and format gates, wrong size and wrong checksum quarantined, publisher verification recorded); `planner_tests.blood` (no publisher hash plans `VerifyLocal`, corrupt records plan review); `archive_ops_tests.blood` (local tampering detected without replacing the baseline) | Covered |
-| Archive | collision, traversal, symlink, Windows reserved names, Unicode, duplicate content, changed version | `archive_state_tests.blood` (reserved names and traversal refused in naming, symlink and case-insensitive collision refusal, length-prefixed Unicode identifiers, journal/migration round trips); `archive_ops_tests.blood` (same-named distinct content stays separate, idempotent import); schema migrations v1 through v5 | Covered |
-| State | partial scan, disappearance guard, lock contention, interrupted commit, migration, disk full | `discovery_tests.blood` (incomplete scan never marks unavailable, whole-purchase and mass-removal guards); `archive_state_tests.blood` (lock contention via `try_lock_path`, interrupted commit journal recovery, atomic abort); migrations v1-v5; `transfer_tests.blood` (simulated disk exhaustion preserves the validated prefix) | Covered |
-| CLI | help, JSON schema, exit codes, dry-run no network, offline commands no network | `main_tests.blood` (typed argument parsing, path precedence, config parsing, init safety); `archive_ops_tests.blood` (JSON round trip, portable CSV); `scripts/smoke.sh` (help exits 0, invalid input exits 2, live-disabled backup exits 4, offline commands run compiler-free); netns gate proves dry-run and offline commands make no network calls | Covered; exit codes 1/3/5/6/130 mappings are documented and exercised at library level, with 3 (authentication required) reachable only after the live gate opens |
-| Security | CRLF injection, curl config injection, URL scheme/host rejection, secret redaction, no credentials in exports | `transport_tests.blood` (header CRLF injection and curl-config injection refused, scheme/host/userinfo/fragment policy, argv and body redaction assertions); `session_tests.blood` (cookie value validation); `archive_ops_tests.blood` (exports contain no absolute paths); signing selection never falls back to another URL | Covered |
+| P0 parser | Raw and pair input normalization, boundaries, redaction | `session_tests.blood` (bounded raw/pair input, terminal newline handling, control/multiline rejection, alternate cookie names); `auth/lifecycle_tests.blood` (failed verification preserves old credential, authenticated verification replaces it); `scripts/auth-lifecycle-test.sh` (hidden PTY, stdin, invalid input preservation, keyring refusal, blocked `auth test`, no canary leakage) | Covered offline |
+| P0 storage | Existing lifecycle tests pass; failed update preserves old bytes | `auth/credential_store_tests.blood` (private directory/file modes, symlink and hard-link refusal, atomic replacement, rotation); `auth/lifecycle_tests.blood`; `scripts/auth-lifecycle-test.sh` | Covered on Linux x86_64 |
+| P0 network | Response classification, TLS/redirect policy, gate denial | `transport_tests.blood` (status classes, redirect validation, timeout, pacing, stdin config, CRLF refusal, argv/session redaction); `session_client_tests.blood` (fixed-origin route, response classes); `provider_gate_tests.blood` (gate denial before secret or network); `auth/lifecycle_tests.blood` | Covered except live TLS failure and live challenge shapes; policy fails closed |
+| P1 protocol | Synthetic action discovery, RSC, pagination, purchases, signing | `protocol_tests.blood` (bounded RSC parsing, reference checks, UTF-8 lengths, duplicate/missing rows, cycle rejection); `signing_tests.blood` (unique action resolution, selection, expiry, denials); `discovery_tests.blood` (multipart request shape, serial pagination, duplicate reread, stale-action limit, external-script rejection, script byte budget, selected signing/commit) | Covered with synthetic fixtures only |
+| P2 catalog | Atomic writes, migration, partial sync retention, offline list | `archive_state_tests.blood` (journal recovery, lock contention, migrations through schema 6); `discovery_tests.blood` (schema-6 metadata, timestamps/provenance, partial-retention and disappearance guards); `archive_ops_tests.blood` (offline search/show/status, sync dry-run, CSV/JSON); `planner_tests.blood` (deterministic ordering) | Covered offline; no live catalog sync performed |
+| P3 transfer | Range, checksum, traversal, disk failure, restart | `transfer_tests.blood` (prefix reconciliation, truncation, 206/wrong range, 200 fallback, 416, cancellation, disk exhaustion, checksum/format quarantine, crash reconciliation, unsafe destination, checkpoint identity); `planner_tests.blood` (traversal and collision refusal); `discovery_tests.blood` (selected signing/commit, verified skip, checksum quarantine) | Covered with synthetic fixtures only |
+| Live smoke | Explicit approval, local owner credential, redacted result | Owner-reported `auth login --verify` and `auth test` session-status results on 2027-01-01. No broader library or download smoke was performed | **Partial, owner waived**: session status only; live catalog and download smoke were not performed and remain unverified |
 
-Additional section 12 requirements: synthetic EPUB/PDF/ZIP fixtures (all suites),
-injected fake clock for rate-limit behavior (`transport_tests.blood`), deterministic
-planning (`planner_tests.blood` double-run equality), parser robustness, schema
-migration, naming, integrity and recovery (rows above), and a large synthetic file
-probe measuring bounded memory for 64 MiB SHA-256 and MD5 hashing
-(`probes/probes_tests.blood`, `docs/feasibility.md`). CI fails on test failures, missing
-license/notice files, or any external network use by tests
-(`.github/workflows/ci.yml`, `scripts/netns-test.sh`).
+## Validation evidence
 
-Latest full evidence: `check-0339` (check + lint 0 findings + 66/66 tests under the
-loopback-only namespace), `check-0340` (repackage + compiler-free smoke with exit-code
-assertions). Area evidence: `check-0235` (protocol), `check-0267` (transport/session),
-`check-0305` (transfer), `check-0321` (signing/discovery), `check-0334` (reproducible
-archive), `check-0335` (pinned CI inspection).
+Final validation commands were run through taskledger:
 
-## Section 13 CI and packaging
+- `check-0187`: `blood check` passed.
+- `check-0188`: `blood lint` passed with 0 findings.
+- `check-0189`: `blood test --all-reaching` passed 127 tests, 0 failed, including the
+  separate `userns`-tagged ownership tests skipped by the netns gate.
+- `check-0190`: `blood build --release -o /tmp/humbleblood-task4` passed.
+- `check-0191`: `bash scripts/auth-lifecycle-test.sh /tmp/humbleblood-task4` passed.
+- `check-0192`: `bash scripts/netns-test.sh` passed (120 tests, loopback-only gate).
+- `check-0193`: compiler-free packaged-binary smoke passed, including offline library
+  commands, sync dry-run safety flags, exit-code checks, and auth lifecycle.
+- `check-0194`: `git diff --check` passed.
 
-- CI runs only Linux x86_64 on `ubuntu-24.04` with SHA-pinned actions
-  (`actions/checkout` v7.0.1, `actions/upload-artifact` v7.0.2) and least-privilege
-  `contents: read`. The Windows job is waived with the MVP deviation and is not tested.
-- The Blood toolchain is checksum-pinned (0.0.28, `6722f48e...`) and verified at install.
-- Release artifacts are `humbleblood-<version>-<os>-<arch>.tar.gz` with executable,
-  README, LICENSE, THIRD_PARTY_NOTICES, docs, and SHA256SUMS (payload and archive).
-- `scripts/package.sh` produced a bit-for-bit reproducible archive across two builds
-  (`check-0334`); binary reproducibility is not otherwise claimed.
-- Clean-host smoke runs the packaged binary with only `curl` and `md5sum` on PATH
-  (`check-0333`, `check-0340`).
-- Minimum curl version: only curl 8.23.0 was exercised (`docs/transport.md`). The
-  features used are long-standing, but no lower bound is verified and none is claimed.
-- Version source: the version constant in `main.blood` matches the package script and
-  docs (single source per release task; Git-tag derivation is not supported by the
-  pinned tooling and is documented as such).
+No offline test fails in the recorded final suite. Live provider compatibility is not
+claimed.
 
-## Section 14 milestones
-
-| Milestone | Status | Evidence |
-| --- | --- | --- |
-| M0 feasibility | Done on Linux x86_64; Windows half waived | `probes/`, `docs/reference.md`, `docs/feasibility.md`; failed ARM64/Windows attempts recorded as blockers |
-| M1 offline core | Done on Linux x86_64; Windows half waived | Full suite `check-0339`, CLI smoke `check-0340` |
-| M2 protocol parser | Done | `protocol_tests.blood`, `docs/protocol.md`; no live traffic, netns-enforced |
-| M3 transport and download engine | Done | `transport_tests.blood` loopback integration, `transfer_tests.blood` resume/integrity/crash, injection and policy tests |
-| M4 mocked live adapter | Done at mock level | `discovery_tests.blood`, `signing_tests.blood`, `docs/discovery.md`; no live smoke performed because authorization is absent |
-| M5 packaging | Done on Linux x86_64; Windows smoke waived | `check-0332` to `check-0335`, `check-0340`, docs |
-| M6 optional (Termux, SQLite, Calibre, terminal UI) | Not started | Required to stay closed until MVP acceptance |
-
-Offline MVP definition of done: initialize, import, verify, list, and export work on
-Linux x86_64 (Windows waived); dry-run is deterministic; no secret leakage demonstrated
-by the transport, session, and export tests; live access is disabled by default and
-`backup` exits 4 without `--dry-run`; tests and documentation complete. **Satisfied on
-the tested target.**
-
-## Acceptance criteria
+## Task acceptance criteria
 
 | Criterion | Status |
 | --- | --- |
-| ac-0001 | Satisfied on Linux x86_64 (native probes: CLI/types/errors, Unicode JSON, base64, atomic replacement and permissions, bounded 64 MiB SHA-256, MD5, timing, subprocesses, cancellation, loopback curl with secrets via stdin). Windows waived (recorded deviation) |
-| ac-0002 | Satisfied on Linux x86_64 (offline CLI lifecycle, deterministic plans, safe paths, recoverable state, sanitized exports, netns-enforced no network). Windows waived (recorded deviation) |
-| ac-0003 | Satisfied (synthetic fixtures reproduce the pinned-source behavior; malformed and ambiguous data rejected within documented bounds) |
-| ac-0004 | Satisfied (loopback transport policy, secret isolation, validated resume, integrity quarantine, crash recovery, verified books never overwritten) |
-| ac-0005 | Satisfied (mocked scan, exact signing, download, and repeat skip pass; live access disabled by default; denial terminal) |
-| ac-0006 | Satisfied on Linux x86_64 (pinned CI, archive contents, checksums, notices, documented usage, compiler-free smoke). Windows waived (recorded deviation) |
-| ac-0007 | **Waived by owner decision; deferred** (blocked on authorization, see below) |
+| ac-0001 | Covered offline: raw and pair input normalize through hidden TTY and stdin within bounds; malformed or oversized input leaks nothing and preserves prior credentials (`session_tests`, `auth/lifecycle_tests`, auth lifecycle script) |
+| ac-0002 | Covered offline: gate denial precedes secret access and network; session response classes are tested; credentials stay origin-bound; failed verification never replaces storage (`provider_gate_tests`, `session_client_tests`, `auth/lifecycle_tests`). Live session status was reported by the owner; live TLS/challenge shapes are not fixture-tested |
+| ac-0003 | Covered synthetically: bounded action discovery, RSC, pagination, purchase, signing, and selected download tests demonstrate success and explicit drift failures; signed data and cookies are not persisted (`protocol_tests`, `signing_tests`, `discovery_tests`) |
+| ac-0004 | Covered offline: deterministic catalog queries, migrations through schema 6, locking, interrupted publication, dry runs, and partial/empty scan safeguards preserve existing archives (`archive_state_tests`, `archive_ops_tests`, `discovery_tests`, `planner_tests`) |
+| ac-0005 | Covered synthetically: selected transfers use planner decisions and transfer checks for traversal/collision, validated ranges and identity, quarantine, safe publication, and verification counts (`transfer_tests`, `planner_tests`, `discovery_tests`, `archive_ops_tests`). Live transfer is gated |
+| ac-0006 | **Waived by owner**: separately authorized session-status smoke results are recorded as redacted owner-reported evidence. The bounded live library smoke was not performed because broader provider formats remain unverified and the gate stays closed. The owner explicitly waived this criterion in the harness to complete the task without live smoke |
+| ac-0007 | Met by this document and the operator docs: supported commands, limitations, schema and security decisions, actual validation evidence, and remaining blockers are documented |
 
-## Full downloader authorization gate (ac-0007)
+## Schema and security decisions
 
-**Status: blocked. Live validation is not claimed.**
+- Inventory schema is version 6. Migrations through version 5 preserve existing archives
+  and are journaled. Schema 6 adds content and product-entitlement identifiers,
+  first/last-seen timestamps, metadata provenance, and explicit scan completeness.
+- Partial scans retain unseen prior rows, mark the scan incomplete, and never
+  automatically delete absent items. Complete empty results require conservative
+  handling.
+- Metadata provenance distinguishes source-reviewed synthetic metadata from
+  owner-verified evidence and unknown local state. Local imports remain unknown for
+  provider provenance.
+- Session cookies never enter config, argv, environment, inventory, journals, logs,
+  exports, or sidecars. The explicitly selected file backend stores the cookie as
+  protected plaintext outside the archive; keyring is unavailable and never falls back.
+- Signed URLs and expiry stay in memory only. CDN requests never carry the session
+  cookie. Raw authenticated pages and responses are not persisted.
+- Transfers publish only verified bytes and quarantine size, format, or publisher
+  checksum failures. Blood `std.crypto` remains unaudited and pre-alpha.
 
-Owner decision (recorded in the task ledger, 2026-12-30): the full downloader live
-validation is deferred and the task is accepted for the offline MVP scope. The
-criterion ac-0007 is waived for this task and carried forward as follow-up work behind
-the same authorization gate.
+## Known gaps and blockers
 
-The full downloader requires, per the brief and ac-0007: separately approved and
-provider-authorized live evidence for one legitimate asset downloaded and verified, a
-repeat run that skips it, and an interruption that resumes safely, with access denial
-stopping the run.
+1. Live library, purchase, signing, and download wire formats are unverified. The signing
+   request remains gated and its path/router-state shape must be resolved from
+   separately authorized, redacted read-only evidence or an authoritative contract.
+2. The broader provider gate is closed: no live library sync, catalog smoke, or
+   selected download run has been performed. Normal `library sync` and `download run`
+   stop at the gate.
+3. TLS failure classification and live challenge/bot-check shapes have no live fixture;
+   they share terminal fail-closed policy paths.
+4. Windows x64 is untested under the recorded waiver. Linux ARM64, macOS, and Termux
+   remain out of scope.
+5. CLI exit codes 1, 3, 5, 6, and 130 are documented, with library-level coverage; exit
+   code 3 requires the live gate to be exercised end to end.
+6. Minimum curl version below 8.23.0 is not verified and not claimed.
 
-Present state:
+## Completion report for task-0004
 
-- No owner authorization for a live smoke test has been recorded, and no provider
-  authorization exists. **No Humble host was contacted at any point in this project.**
-- All discovery, signing, and download behavior is proven against mocks and loopback
-  only (`docs/discovery.md`, `docs/transfer.md`).
-- The transport host policy has no live Humble or CDN hosts configured; live use fails
-  closed at the policy and the `network.live_enabled` gate.
+Implemented session input normalization, fixed-origin session-status verification,
+transactional verified login/update, bounded RSC and action discovery, synthetic
+signing and library enumeration, schema-6 durable catalog metadata and migration,
+offline library commands with local-only sync dry-run, selected download plan/status and
+synthetic selected execution, fail-closed gates for all broader provider actions, and
+updated operator and evidence documentation.
 
-To unblock, all of the following are required: explicit recorded owner approval;
-provider authorization for live testing; an updated transport policy naming the exact
-hosts; the three live evidence cases above plus a denial-stop observation; and a
-separate validation pass. Until then this criterion remains blocked and the MVP is
-complete only for the offline scope.
+Changed tracked files:
 
-## Known gaps
+- `README.md`
+- `docs/architecture.md`
+- `docs/authentication.md`
+- `docs/discovery.md`
+- `docs/evidence.md`
+- `docs/humbleblood-v0.2.0-decisions.md`
+- `docs/operations.md`
+- `docs/protocol.md`
+- `docs/transfer.md`
+- `docs/transport.md`
+- `scripts/smoke.sh`
+- `src/humbleblood/archive_ops.blood`
+- `src/humbleblood/archive_ops_tests.blood`
+- `src/humbleblood/archive_state.blood`
+- `src/humbleblood/archive_state_tests.blood`
+- `src/humbleblood/cli/arguments.blood`
+- `src/humbleblood/discovery.blood`
+- `src/humbleblood/discovery_tests.blood`
+- `src/humbleblood/main.blood`
+- `src/humbleblood/main_tests.blood`
+- `src/humbleblood/planner.blood`
+- `src/humbleblood/planner_tests.blood`
+- `src/humbleblood/protocol.blood`
+- `src/humbleblood/protocol_tests.blood`
+- `src/humbleblood/session_client.blood`
+- `src/humbleblood/session_client_tests.blood`
+- `src/humbleblood/signing.blood`
+- `src/humbleblood/transfer_tests.blood`
+- `src/humbleblood/transport.blood`
+- `src/humbleblood/transport_tests.blood`
 
-1. TLS failure classification has no offline fixture (the policy forbids loopback
-   HTTPS); it shares the fail-closed curl-error path and needs live evidence.
-2. Live challenge/bot-check page shapes are not fixture-tested; the terminal-403 policy
-   behavior is.
-3. Windows x64 is untested under the recorded waiver.
-4. CLI exit codes 1/3/5/6/130 are documented but not asserted end to end; 3 requires
-   the live gate.
-5. Minimum curl version below 8.23.0 is not verified and not claimed.
+`src/humbleblood/session_client.blood` and `session_client_tests.blood` were introduced
+earlier in this task and are included in the task change history. Live validation
+occurred only for the owner-reported fixed-origin session-status checks on 2027-01-01;
+the owner waived ac-0006 in the harness to complete the task without the bounded live
+library smoke, and no live library or download validation occurred.

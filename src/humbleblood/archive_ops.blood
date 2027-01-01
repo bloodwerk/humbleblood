@@ -177,8 +177,15 @@ priv fn csv_cell(value: str) -> str fails { std.Malformed } {
     std.text.from_utf8_slice(bytes.view_of())?
 }
 
+priv fn optional_epoch_csv(value: Option<u64>) -> str {
+    match value {
+        .Some(timestamp) => std.text.show(timestamp),
+        .None => "",
+    }
+}
+
 priv fn export_csv(state: Inventory) -> str fails { std.Malformed } {
-    let output: str = "\"record_type\",\"id\",\"asset_id\",\"revision\",\"path\",\"format\",\"size_bytes\",\"sha256\",\"verification_status\",\"integrity_status\",\"publisher_md5\"\n"
+    let output: str = "\"record_type\",\"id\",\"asset_id\",\"revision\",\"path\",\"format\",\"size_bytes\",\"sha256\",\"verification_status\",\"integrity_status\",\"publisher_md5\",\"content_id\",\"product_entitlement_id\",\"first_seen_at\",\"last_seen_at\",\"metadata_provenance\"\n"
     for asset in state.assets {
         output.push(csv_cell("asset_revision")?)
         output.push(",")
@@ -189,9 +196,25 @@ priv fn export_csv(state: Inventory) -> str fails { std.Malformed } {
         output.push(csv_cell(std.text.show(asset.revision))?)
         output.push(",")
         output.push(csv_cell(asset.relative_path)?)
-        output.push(",\"\",\"\",")
+        output.push(",")
+        output.push(csv_cell(asset.format)?)
+        output.push(",")
+        output.push(csv_cell(optional_epoch_csv(asset.size_bytes))?)
+        output.push(",")
         output.push(csv_cell(asset.sha256.clone().unwrap_or(""))?)
-        output.push(",\"unknown\",\"unknown\",\"\"\n")
+        output.push(",\"unknown\",\"unknown\",")
+        output.push(csv_cell(asset.publisher_md5.clone().unwrap_or(""))?)
+        output.push(",")
+        output.push(csv_cell(asset.content_id.clone().unwrap_or(""))?)
+        output.push(",")
+        output.push(csv_cell(asset.product_entitlement_id.clone().unwrap_or(""))?)
+        output.push(",")
+        output.push(csv_cell(optional_epoch_csv(asset.first_seen_at))?)
+        output.push(",")
+        output.push(csv_cell(optional_epoch_csv(asset.last_seen_at))?)
+        output.push(",")
+        output.push(csv_cell(metadata_provenance_name(asset.metadata_provenance))?)
+        output.push("\n")
     }
     for artifact in state.local_artifacts {
         output.push(csv_cell("local_artifact")?)
@@ -213,7 +236,7 @@ priv fn export_csv(state: Inventory) -> str fails { std.Malformed } {
         output.push(csv_cell(integrity_status_name(artifact.integrity_status))?)
         output.push(",")
         output.push(csv_cell(artifact.publisher_md5.clone().unwrap_or(""))?)
-        output.push("\n")
+        output.push(",\"\",\"\",\"\",\"\",\"unknown\"\n")
     }
     output
 }
@@ -224,6 +247,8 @@ priv struct StatusOutput {
     schema_version: u64,
     generation: u64,
     scan_state: str,
+    last_scan_at: Option<u64>,
+    last_scan_complete: bool,
     asset_revisions: u64,
     local_artifacts: u64,
     changed: u64,
@@ -241,11 +266,83 @@ priv fn status_output(state: Inventory) -> StatusOutput {
         schema_version: CURRENT_STATE_SCHEMA,
         generation: state.generation,
         scan_state: if state.last_scan_at is .None { "never_scanned" } else if state.last_scan_complete { "inventory_present" } else { "incomplete_scan" },
+        last_scan_at: state.last_scan_at,
+        last_scan_complete: state.last_scan_complete,
         asset_revisions: state.assets.len(),
         local_artifacts: state.local_artifacts.len(),
         changed,
         missing,
     }
+}
+
+@derive(std.Json)
+priv struct LibrarySyncDryRunOutput {
+    dry_run: bool,
+    network_attempted: bool,
+    catalog_changed: bool,
+    cached_asset_revisions: u64,
+    scan_state: str,
+    last_scan_at: Option<u64>,
+}
+
+priv fn library_sync_dry_run(state: Inventory) -> LibrarySyncDryRunOutput {
+    LibrarySyncDryRunOutput { dry_run: true, network_attempted: false, catalog_changed: false, cached_asset_revisions: state.assets.len(), scan_state: scan_state_name(state), last_scan_at: state.last_scan_at }
+}
+
+priv fn render_library_sync_dry_run(output: LibrarySyncDryRunOutput, json: bool) -> str {
+    if json { return std.json.encode(output) }
+    let last_scan: str = match output.last_scan_at { .Some(timestamp) => std.text.show(timestamp), .None => "never" }
+    let text: str = "Library sync dry-run: no provider request was made; catalog was not changed.\n"
+    text.push("Cached scan: ${output.scan_state}; asset revisions: ${output.cached_asset_revisions}; last scan (Unix seconds): ${last_scan}.\n")
+    text
+}
+
+@derive(std.Json)
+priv struct DownloadArtifactStatus {
+    artifact_id: str,
+    asset_id: Option<str>,
+    relative_path: str,
+    format: str,
+    size_bytes: u64,
+    verification_status: ArtifactStatus,
+    integrity_status: IntegrityStatus,
+}
+
+@derive(std.Json)
+priv struct DownloadStatusOutput {
+    generation: u64,
+    local_artifacts: u64,
+    publisher_verified: u64,
+    changed: u64,
+    missing: u64,
+    integrity_failures: u64,
+    artifacts: Vec<DownloadArtifactStatus>,
+}
+
+priv fn download_status(state: Inventory) -> DownloadStatusOutput {
+    let artifacts: Vec<DownloadArtifactStatus> = Vec.new<DownloadArtifactStatus>()
+    let publisher_verified: u64 = 0u64
+    let changed: u64 = 0u64
+    let missing: u64 = 0u64
+    let integrity_failures: u64 = 0u64
+    for artifact in state.local_artifacts {
+        if artifact.integrity_status == .PublisherVerified { publisher_verified += 1u64 }
+        if artifact.verification_status == .Changed { changed += 1u64 }
+        if artifact.verification_status == .Missing { missing += 1u64 }
+        if artifact.integrity_status == .Corrupt { integrity_failures += 1u64 }
+        artifacts.push(DownloadArtifactStatus { artifact_id: artifact.artifact_id.clone(), asset_id: artifact.asset_id.clone(), relative_path: artifact.relative_path.clone(), format: artifact.format.clone(), size_bytes: artifact.size_bytes, verification_status: artifact.verification_status, integrity_status: artifact.integrity_status })
+    }
+    DownloadStatusOutput { generation: state.generation, local_artifacts: artifacts.len(), publisher_verified, changed, missing, integrity_failures, artifacts }
+}
+
+priv fn render_download_status(output: DownloadStatusOutput, json: bool) -> str {
+    if json { return std.json.encode(output) }
+    let text: str = "Committed artifacts: ${output.local_artifacts}; publisher-verified: ${output.publisher_verified}; changed: ${output.changed}; missing: ${output.missing}; integrity failures: ${output.integrity_failures}.\n"
+    for artifact in output.artifacts {
+        let identity: str = artifact.asset_id.clone().unwrap_or("local import")
+        text.push("${identity}\t${artifact_status_name(artifact.verification_status)}\t${integrity_status_name(artifact.integrity_status)}\t${artifact.relative_path}\n")
+    }
+    text
 }
 
 priv fn render_library_list(state: Inventory, json: bool) -> str {
@@ -267,6 +364,58 @@ priv fn render_library_list(state: Inventory, json: bool) -> str {
         output.push("${artifact_status_name(artifact.verification_status)}\t${artifact.format}\t${artifact.size_bytes}\t${artifact.relative_path}\n")
     }
     output
+}
+
+@derive(std.Json)
+priv struct LibraryShowOutput {
+    asset_id: str,
+    found: bool,
+    revisions: Vec<AssetRevision>,
+}
+
+priv fn library_show(state: Inventory, asset_id: str) -> LibraryShowOutput {
+    let revisions: Vec<AssetRevision> = Vec.new<AssetRevision>()
+    for asset in state.assets {
+        if asset.asset_id == asset_id { revisions.push(asset.clone()) }
+    }
+    LibraryShowOutput { asset_id: asset_id.clone(), found: !revisions.is_empty(), revisions }
+}
+
+priv fn metadata_provenance_name(provenance: MetadataProvenance) -> str {
+    match provenance {
+        .SourceReviewed => "source_reviewed",
+        .OwnerVerified => "owner_verified",
+        .Unknown => "unknown",
+    }
+}
+
+priv fn optional_epoch_text(value: Option<u64>) -> str {
+    match value {
+        .Some(timestamp) => std.text.show(timestamp),
+        .None => "unknown",
+    }
+}
+
+priv fn render_library_show(output: LibraryShowOutput, json: bool) -> str {
+    if json { return std.json.encode(output) }
+    if !output.found { return "No cached asset matches ${output.asset_id}.\n" }
+    let text: str = ""
+    for revision in output.revisions {
+        text.push("Asset ID: ${revision.asset_id}\n")
+        text.push("Revision: ${revision.revision}\n")
+        text.push("Path: ${revision.relative_path}\n")
+        text.push("Title: ${revision.title}\n")
+        text.push("Purchase: ${revision.purchase_id} (${revision.purchase_title})\n")
+        text.push("Entitlement: ${revision.entitlement_id}\n")
+        text.push("Content ID: ${revision.content_id.clone().unwrap_or("unknown")}\n")
+        text.push("Product entitlement ID: ${revision.product_entitlement_id.clone().unwrap_or("unknown")}\n")
+        text.push("Platform/format: ${revision.platform}/${revision.format}\n")
+        text.push("First seen: ${optional_epoch_text(revision.first_seen_at)}\n")
+        text.push("Last seen: ${optional_epoch_text(revision.last_seen_at)}\n")
+        text.push("Metadata source: ${metadata_provenance_name(revision.metadata_provenance)}\n")
+        text.push("Available: ${revision.available}\n")
+    }
+    text
 }
 
 priv fn render_inventory_json(state: Inventory) -> str {
@@ -291,7 +440,7 @@ priv fn search_assets(state: Inventory, query: str) -> SearchOutput {
     let q: str = std.text.ascii_lower_str(query)
     let matches: Vec<SearchMatch> = Vec.new<SearchMatch>()
     for asset in state.assets {
-        let hit: bool = std.text.ascii_lower_str(asset.title).contains(q) || std.text.ascii_lower_str(asset.purchase_title).contains(q) || std.text.ascii_lower_str(asset.asset_id).contains(q) || std.text.ascii_lower_str(asset.filename).contains(q)
+        let hit: bool = std.text.ascii_lower_str(asset.title).contains(q) || std.text.ascii_lower_str(asset.purchase_title).contains(q) || std.text.ascii_lower_str(asset.asset_id).contains(q) || std.text.ascii_lower_str(asset.filename).contains(q) || std.text.ascii_lower_str(asset.content_id.clone().unwrap_or("")).contains(q) || std.text.ascii_lower_str(asset.product_entitlement_id.clone().unwrap_or("")).contains(q)
         if hit {
             matches.push(SearchMatch { asset_id: asset.asset_id.clone(), title: asset.title.clone(), relative_path: asset.relative_path.clone(), revision: asset.revision })
         }

@@ -173,3 +173,16 @@ test "backup dry-run reports cached scan state and accepted format filters" {
         assert report.actions.is_empty()
     }
 }
+
+test "planner refuses traversal and absolute cached destinations before transfer" {
+    let assets: Vec<PlanAsset> = Vec.new<PlanAsset>()
+    assets.push(PlanAsset { asset_id: "escape", revision: 1u64, relative_path: "../outside.epub", format: "epub", platform: "linux-x64", size_bytes: Option.Some(8u64), publisher_sha256: Option.None, available: true })
+    assets.push(PlanAsset { asset_id: "absolute", revision: 1u64, relative_path: "/tmp/outside.epub", format: "epub", platform: "linux-x64", size_bytes: Option.Some(8u64), publisher_sha256: Option.None, available: true })
+    assets.push(PlanAsset { asset_id: "windows", revision: 1u64, relative_path: "books\\outside.epub", format: "epub", platform: "linux-x64", size_bytes: Option.Some(8u64), publisher_sha256: Option.None, available: true })
+    let plan: Vec<PlanAction> = plan_backup(assets, empty_locals(), empty_observations(), no_filter())
+    assert plan.len() == 3u64
+    for action in plan {
+        assert action.action == .Conflict
+        assert action.reason == "unsafe identity or colliding destination"
+    }
+}

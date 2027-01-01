@@ -25,6 +25,11 @@ fn detail_error_is(html: str, purchase_id: str, expected: ProtocolError) -> bool
     if result is .Err(error) { error == expected } else { false }
 }
 
+fn library_action_error_is(text: str, expected: ProtocolError) -> bool {
+    let result: Result<LibraryActionPage, ProtocolError> = try { parse_library_action_page(text, 1u64)? }
+    if result is .Err(error) { error == expected } else { false }
+}
+
 test "RSC frame decoding handles chunk type and escaped payload" {
     assert frame_string("[1,\"hello\\nworld\"]")? == Option.Some("hello\nworld")
     assert frame_string("[0]")? is .None
@@ -115,4 +120,77 @@ test "composite asset identifiers use unambiguous length-prefixed UTF-8 componen
     assert left != right
     assert std.json.encode<Platform>(.Ebook) == "\"ebook\""
     assert unicode == composite_asset_id(AssetIdParts { purchase_id: "p-猫", product_entitlement_id: "e", entitlement_id: "b", platform: .Ebook, download_key: "k", filename: "file.epub" })
+}
+
+test "library action decoder resolves bounded RSC references and entitlement identities" {
+    let response: str = "0:{\"a\":\"$$@1\"}\n1:{\"success\":true,\"results\":\"$$2:items\",\"pagination\":{\"page\":1,\"totalPages\":1,\"totalDocs\":2}}\n2:{\"items\":[\"$$3\",\"$$4\"]}\n3:{\"id\":\"$$7:nested:0:id\",\"title\":\"$$6\",\"contentId\":\"$$5:content\",\"productEntitlementId\":\"$$undefined\",\"type\":\"download_drm_free\",\"subtitle\":\"$$$$literal\",\"date\":\"$$D2027-01-01T00:00:00.000Z\"}\n4:{\"id\":\"standalone-item\",\"title\":\"Solo\",\"contentId\":\"solo-content\",\"productEntitlementId\":null,\"deliveryMethods\":[\"download\"]}\n5:{\"id\":\"entitlement-1\",\"content\":\"content-1\"}\n6:T11,Café\nGuide\n7:{\"nested\":[{\"id\":\"entitlement-1\"}]}\n"
+    let page: LibraryActionPage = parse_library_action_page(response, 1u64)?
+    assert page.page == 1u64
+    assert page.total_pages == 1u64
+    assert page.total_docs == 2u64
+    assert page.entitlements.len() == 2u64
+    assert page.entitlements[0].id == "entitlement-1"
+    assert page.entitlements[0].title == "Café\nGuide"
+    assert page.entitlements[0].content_id == "content-1"
+    assert page.entitlements[0].purchase_id == "entitlement-1"
+    assert page.entitlements[0].product_entitlement_id is .None
+    assert page.entitlements[0].has_files
+    assert page.entitlements[1].purchase_id == "standalone-item"
+    assert page.entitlements[1].has_files
+}
+
+test "library action decoder marks duplicate IDs within one page" {
+    let response: str = "0:{\"a\":\"$$@1\"}\n1:{\"success\":true,\"results\":[\"$$2\",\"$$2\"],\"pagination\":{\"page\":1,\"totalPages\":1,\"totalDocs\":2}}\n2:{\"id\":\"same-item\",\"title\":\"Same\",\"contentId\":\"same-content\",\"productEntitlementId\":null,\"deliveryMethods\":[\"download\"]}\n"
+    let page: LibraryActionPage = parse_library_action_page(response, 1u64)?
+    assert page.entitlements.len() == 1u64
+    assert page.duplicate_ids
+}
+
+test "standalone key-only entitlement has no downloadable files" {
+    let action: str = "0:{\"a\":\"$$@1\"}\n1:{\"success\":true,\"results\":[\"$$2\"],\"pagination\":{\"page\":1,\"totalPages\":1,\"totalDocs\":1}}\n2:{\"id\":\"standalone-key\",\"title\":\"Key Only\",\"contentId\":\"key-content\",\"productEntitlementId\":null,\"type\":\"key\"}\n"
+    let page: LibraryActionPage = parse_library_action_page(action, 1u64)?
+    assert page.entitlements.len() == 1u64
+    assert page.entitlements[0].purchase_id == "standalone-key"
+    assert page.entitlements[0].product_entitlement_id is .None
+    assert !page.entitlements[0].has_files
+
+    let detail_row: str = "3:{\"productEntitlementId\":\"key-product\",\"userLibraryItem\":{\"title\":\"Key Only\",\"entitlements\":{\"downloads\":[]}}}\n"
+    let detail: PurchaseDetail = parse_purchase_page(fake_rsc_page(detail_row, 64u64), "standalone-key")?
+    assert detail.assets.len() == 0u64
+}
+
+test "library action decoder rejects cycles, missing rows, duplicate rows, and bad progress" {
+    let cycle: str = "0:{\"a\":\"$$@1\"}\n1:{\"success\":true,\"results\":\"$$2:results\",\"pagination\":{\"page\":1,\"totalPages\":1,\"totalDocs\":1}}\n2:{\"results\":\"$$2:results\"}\n"
+    assert library_action_error_is(cycle, .ReferenceCycle)
+
+    let missing: str = "0:{\"a\":\"$$@9\"}\n1:{\"success\":true}\n"
+    assert library_action_error_is(missing, .MissingReference)
+
+    let duplicate: str = "0:{\"a\":\"$$@1\"}\n1:{\"success\":true}\n1:{\"success\":true}\n"
+    assert library_action_error_is(duplicate, .DuplicateRowId)
+
+    let wrong_page: str = "0:{\"a\":\"$$@1\"}\n1:{\"success\":true,\"results\":[],\"pagination\":{\"page\":2,\"totalPages\":2,\"totalDocs\":0}}\n"
+    assert library_action_error_is(wrong_page, .InvalidPagination)
+
+    let bad_text_length: str = "0:{\"a\":\"$$@1\"}\n1:T5,abc\n"
+    assert library_action_error_is(bad_text_length, .MalformedActionFrame)
+
+    let bad_utf8_boundary: str = "0:{\"a\":\"$$@1\"}\n1:T4,Café\n"
+    assert library_action_error_is(bad_utf8_boundary, .MalformedActionFrame)
+
+    let malformed_line: str = "0:{\"a\":\"$$@1\"}\nnot-a-row\n"
+    assert library_action_error_is(malformed_line, .MalformedActionFrame)
+
+    let action_error: str = "0:{\"a\":\"$$@1\"}\n1:E{\"message\":\"denied\"}\n"
+    assert library_action_error_is(action_error, .ErrorRow)
+}
+
+test "RSC reference expansion stops at its aggregate decoded-byte budget" {
+    let large: str = ""
+    for _ in 0u64..700000u64 { large.push("x") }
+    let response: str = "0:{\"a\":\"$$@1\"}\n1:{\"success\":true,\"results\":[],\"pagination\":{\"page\":1,\"totalPages\":1,\"totalDocs\":0},\"extra\":[\"$$2\",\"$$2\",\"$$2\",\"$$2\",\"$$2\",\"$$2\"]}\n2:{\"large\":\""
+    response.push(large)
+    response.push("\"}\n")
+    let result: Result<str, ProtocolError> = try { rsc_action_answer_json(response)? }
+    assert result is .Err(ProtocolError.PayloadTooLarge)
 }

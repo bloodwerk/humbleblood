@@ -12,8 +12,8 @@ no other module may open sockets or spawn network processes.
 | `src/humbleblood/cli/arguments.blood` | Typed global options and command argument schema |
 | `src/humbleblood/config/settings.blood` | TOML defaults, typed settings and conservative validation |
 | `src/humbleblood/archive_state.blood` | Schema-versioned inventory, safe naming, revisions, recovery journal, locking, migrations |
-| `src/humbleblood/archive_ops.blood` | Offline import, hashing, verification, status, list, JSON/CSV export |
-| `src/humbleblood/planner.blood` | Pure backup planning (filters, skips, resumes, review, dedup) plus state-backed dry-run input builders |
+| `src/humbleblood/archive_ops.blood` | Offline import, hashing, verification, list/show/search/status, JSON/CSV export |
+| `src/humbleblood/planner.blood` | Pure backup and selected-download planning (filters, skips, resumes, review, dedup) |
 | `src/humbleblood/protocol.blood` | Bounded synthetic RSC parsing into typed purchases and ebook assets |
 | `src/humbleblood/session.blood` | Protected session-cookie input, validation, zeroization |
 | `src/humbleblood/transport.blood` | Host-pinned curl and fake transports, status classification, pacing, bounded responses |
@@ -29,11 +29,11 @@ the feasibility gate and is not part of the application.
 ```
 library/purchase pages (synthetic RSC)
     -> src/humbleblood/protocol.blood        typed Purchase / EbookAsset
-    -> src/humbleblood/discovery.blood       ScanReport -> apply_scan -> inventory (schema 5)
-    -> src/humbleblood/planner.blood         PlanAction[] (pure)
+    -> src/humbleblood/discovery.blood       ScanReport -> apply_scan -> inventory (schema 6)
+    -> src/humbleblood/planner.blood         PlanAction[] (offline)
     -> src/humbleblood/signing.blood         just-in-time signed URL (ephemeral)
     -> src/humbleblood/transfer.blood        verified commit -> LocalArtifact record
-    -> src/humbleblood/archive_ops.blood     verify / status / export
+    -> src/humbleblood/archive_ops.blood     verify / library list/show/search/status / gated sync / export
 ```
 
 The transport is the only network boundary: `curl` is spawned directly with an argv
@@ -50,6 +50,8 @@ local artifacts record size, SHA-256, optional publisher MD5, verification statu
 integrity status. Transfers use private partial files and durable checkpoints; see
 [transfer.md](transfer.md).
 
+
+Schema 6 also stores optional content and product-entitlement IDs, first/last-seen timestamps, metadata provenance, and global scan completeness. A partial scan updates only seen rows and retains unseen records.
 ## Cross-cutting rules
 
 - Fail closed on ambiguity, incompatible shapes, unsafe paths, and restrictions.

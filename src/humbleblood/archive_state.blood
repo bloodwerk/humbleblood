@@ -1,8 +1,15 @@
 namespace humbleblood
 
-const CURRENT_STATE_SCHEMA: u64 = 5u64
+const CURRENT_STATE_SCHEMA: u64 = 6u64
 const MAX_INVENTORY_BYTES: u64 = 16777216u64
 
+@derive(std.Json, std.Eq, Copy)
+@std.Json(rename_all: "snake_case")
+priv enum MetadataProvenance {
+    SourceReviewed,
+    OwnerVerified,
+    Unknown,
+}
 @derive(std.Json, std.Eq)
 priv struct AssetRevision {
     asset_id: str,
@@ -11,6 +18,8 @@ priv struct AssetRevision {
     sha256: Option<str>,
     title: str = "",
     purchase_id: str = "",
+    content_id: Option<str> = .None,
+    product_entitlement_id: Option<str> = .None,
     purchase_title: str = "",
     entitlement_id: str = "",
     download_key: str = "",
@@ -21,6 +30,9 @@ priv struct AssetRevision {
     publisher_md5: Option<str> = .None,
     publisher_sha1: Option<str> = .None,
     available_until: Option<str> = .None,
+    first_seen_at: Option<u64> = .None,
+    last_seen_at: Option<u64> = .None,
+    metadata_provenance: MetadataProvenance = .Unknown,
     available: bool = true,
 }
 
@@ -47,6 +59,9 @@ priv struct AssetMetadata {
     asset_id: str,
     title: str,
     purchase_id: str,
+    content_id: Option<str> = .None,
+    product_entitlement_id: Option<str> = .None,
+    metadata_provenance: MetadataProvenance = .SourceReviewed,
     purchase_title: str,
     entitlement_id: str,
     download_key: str,
@@ -405,6 +420,8 @@ priv fn inventory_apply_scan(move state: Inventory, rows: [AssetMetadata], mark_
                 sha256: .None,
                 title: meta.title.clone(),
                 purchase_id: meta.purchase_id.clone(),
+                content_id: meta.content_id.clone(),
+                product_entitlement_id: meta.product_entitlement_id.clone(),
                 purchase_title: meta.purchase_title.clone(),
                 entitlement_id: meta.entitlement_id.clone(),
                 download_key: meta.download_key.clone(),
@@ -415,17 +432,26 @@ priv fn inventory_apply_scan(move state: Inventory, rows: [AssetMetadata], mark_
                 publisher_md5: meta.publisher_md5.clone(),
                 publisher_sha1: meta.publisher_sha1.clone(),
                 available_until: meta.available_until.clone(),
+                first_seen_at: Option.Some(now),
+                last_seen_at: Option.Some(now),
+                metadata_provenance: meta.metadata_provenance,
                 available: true,
             })
             changed = true
         } else {
             let latest: AssetRevision = state.assets[latest_index]
+            let first_seen_at: Option<u64> = Option.Some(latest.first_seen_at.unwrap_or(now))
             if metadata_identity_matches(latest, meta) {
-                if latest.size_bytes != meta.size_bytes || latest.publisher_md5 != meta.publisher_md5 || latest.publisher_sha1 != meta.publisher_sha1 || latest.available_until != meta.available_until || !latest.available {
+                if latest.size_bytes != meta.size_bytes || latest.publisher_md5 != meta.publisher_md5 || latest.publisher_sha1 != meta.publisher_sha1 || latest.available_until != meta.available_until || latest.content_id != meta.content_id || latest.product_entitlement_id != meta.product_entitlement_id || latest.metadata_provenance != meta.metadata_provenance || latest.last_seen_at != Option.Some(now) || latest.first_seen_at is .None || !latest.available {
                     state.assets[latest_index].size_bytes = meta.size_bytes
                     state.assets[latest_index].publisher_md5 = meta.publisher_md5.clone()
                     state.assets[latest_index].publisher_sha1 = meta.publisher_sha1.clone()
                     state.assets[latest_index].available_until = meta.available_until.clone()
+                    state.assets[latest_index].content_id = meta.content_id.clone()
+                    state.assets[latest_index].product_entitlement_id = meta.product_entitlement_id.clone()
+                    state.assets[latest_index].first_seen_at = first_seen_at
+                    state.assets[latest_index].last_seen_at = Option.Some(now)
+                    state.assets[latest_index].metadata_provenance = meta.metadata_provenance
                     state.assets[latest_index].available = true
                     changed = true
                 }
@@ -443,6 +469,8 @@ priv fn inventory_apply_scan(move state: Inventory, rows: [AssetMetadata], mark_
                     sha256: .None,
                     title: meta.title.clone(),
                     purchase_id: meta.purchase_id.clone(),
+                    content_id: meta.content_id.clone(),
+                    product_entitlement_id: meta.product_entitlement_id.clone(),
                     purchase_title: meta.purchase_title.clone(),
                     entitlement_id: meta.entitlement_id.clone(),
                     download_key: meta.download_key.clone(),
@@ -453,6 +481,9 @@ priv fn inventory_apply_scan(move state: Inventory, rows: [AssetMetadata], mark_
                     publisher_md5: meta.publisher_md5.clone(),
                     publisher_sha1: meta.publisher_sha1.clone(),
                     available_until: meta.available_until.clone(),
+                    first_seen_at: Option.Some(now),
+                    last_seen_at: Option.Some(now),
+                    metadata_provenance: meta.metadata_provenance,
                     available: true,
                 })
                 changed = true
@@ -509,6 +540,9 @@ priv fn validate_inventory(state: Inventory) fails { StateError } {
     for i in 0u64..state.assets.len() {
         let .Some(asset) = state.assets.get_view(i) else { fail StateError.InvalidState }
         if asset.asset_id.is_empty() || asset.revision == 0u64 || !relative_path_is_safe(asset.relative_path) { fail StateError.UnsafeRelativePath }
+        if asset.content_id is .Some(value) && !component_is_safe(value) { fail StateError.InvalidState }
+        if asset.product_entitlement_id is .Some(value) && !component_is_safe(value) { fail StateError.InvalidState }
+        if asset.first_seen_at is .Some(first) && asset.last_seen_at is .Some(last) && last < first { fail StateError.InvalidState }
         if asset.format != "" {
             if asset.format != "epub" && asset.format != "pdf" && asset.format != "cbz" { fail StateError.InvalidState }
             if asset.purchase_id.is_empty() || asset.entitlement_id.is_empty() || asset.download_key.is_empty() || asset.filename.is_empty() { fail StateError.InvalidState }
@@ -586,6 +620,12 @@ priv fn decode_inventory(text: str) -> (Inventory, bool) fails { std.json.Bad, S
         return (migrated, true)
     }
     if version == 4u64 {
+        let legacy: Inventory = std.json.decode<Inventory>(text)?
+        let migrated: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: legacy.generation, last_scan_at: legacy.last_scan_at, last_scan_complete: legacy.last_scan_complete, assets: legacy.assets, local_artifacts: legacy.local_artifacts }
+        validate_inventory(migrated)?
+        return (migrated, true)
+    }
+    if version == 5u64 {
         let legacy: Inventory = std.json.decode<Inventory>(text)?
         let migrated: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: legacy.generation, last_scan_at: legacy.last_scan_at, last_scan_complete: legacy.last_scan_complete, assets: legacy.assets, local_artifacts: legacy.local_artifacts }
         validate_inventory(migrated)?
@@ -700,7 +740,7 @@ priv fn load_inventory_locked(archive: str) -> Inventory needs { std.sys.Fs } fa
             write_inventory_file(path, recovered)?
             return recovered
         }
-        let migrated_state: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: next_generation, last_scan_at: loaded.last_scan_at, assets: loaded.assets, local_artifacts: loaded.local_artifacts }
+        let migrated_state: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: next_generation, last_scan_at: loaded.last_scan_at, last_scan_complete: loaded.last_scan_complete, assets: loaded.assets, local_artifacts: loaded.local_artifacts }
         persist_state_locked(archive, migrated_state)?
         return migrated_state
     }

@@ -121,8 +121,12 @@ priv fn validate_request(request: view HttpRequest, policy: view TransportPolicy
         if body.len() > MAX_HTTP_BODY_BYTES { fail TransportError.InvalidRequest }
         for i in 0u64..body.len() {
             let byte: u8 = body.byte(i)
-            if byte < 32u8 || byte == 127u8 { fail TransportError.InvalidRequest }
-        }
+            if byte < 32u8 || byte == 127u8 {
+                let valid_crlf: bool = byte == '\r' && i + 1u64 < body.len() && body.byte(i + 1u64) == '\n'
+                let paired_lf: bool = byte == '\n' && i > 0u64 && body.byte(i - 1u64) == '\r'
+                if !valid_crlf && !paired_lf { fail TransportError.InvalidRequest }
+            }
+}
     }
     for header in request.headers { if !safe_header(header) { fail TransportError.InvalidRequest } }
     let parsed: std.url.Url = try { std.url.parse(request.url)? } catch { std.Malformed { .. } => fail TransportError.InvalidUrl }
@@ -220,8 +224,16 @@ priv fn append_quoted_str(mut output: std.bytes.Bytes, value: str) {
     output.push_byte('"')
     for i in 0u64..value.len() {
         let byte: u8 = value.byte(i)
-        if byte == '"' || byte == '\\' { output.push_byte('\\') }
-        output.push_byte(byte)
+        if byte == '\r' {
+            output.push_byte('\\')
+            output.push_byte('r')
+        } else if byte == '\n' {
+            output.push_byte('\\')
+            output.push_byte('n')
+        } else {
+            if byte == '"' || byte == '\\' { output.push_byte('\\') }
+            output.push_byte(byte)
+        }
     }
     output.push_byte('"')
 }

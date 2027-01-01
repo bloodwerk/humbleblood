@@ -195,6 +195,29 @@ test "schema four migration keeps asset rows and fills discovery metadata defaul
     }
 }
 
+test "schema five migration preserves catalog data and initializes provenance fields as unknown" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-migrate-v5")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root: str = std.r#test.TempDir.path(dir)
+        let archive: str = std.path.join(root, "books")
+        assert ensure_archive_dir(archive)?
+        assert ensure_state_directories(archive)?
+        let v5: str = "{\"schema_version\":5,\"generation\":41,\"last_scan_at\":1735689600,\"last_scan_complete\":false,\"assets\":[{\"asset_id\":\"cached-v5\",\"revision\":1,\"relative_path\":\"books/cached-v5.epub\",\"sha256\":null,\"title\":\"Cached title\",\"purchase_id\":\"purchase-v5\",\"purchase_title\":\"Bundle\",\"entitlement_id\":\"entitlement-v5\",\"download_key\":\"book_ebook\",\"filename\":\"cached.epub\",\"format\":\"epub\",\"platform\":\"ebook\",\"size_bytes\":17,\"publisher_md5\":null,\"publisher_sha1\":null,\"available_until\":null,\"available\":true}],\"local_artifacts\":[]}"
+        std.sys.Fs.write(inventory_path(archive), std.bytes.of_str(v5))?
+        let migrated: Inventory = load_inventory(archive)?
+        assert migrated.schema_version == CURRENT_STATE_SCHEMA
+        assert migrated.generation == 42u64
+        assert !migrated.last_scan_complete
+        assert migrated.assets.len() == 1u64
+        assert migrated.assets[0].asset_id == "cached-v5"
+        assert migrated.assets[0].first_seen_at is .None
+        assert migrated.assets[0].last_seen_at is .None
+        assert migrated.assets[0].metadata_provenance == .Unknown
+        assert std.sys.Fs.exists(journal_snapshot_path(archive, 42u64))?
+    }
+}
+
 test "destination resolution rejects symlinks and case-insensitive collisions" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         std.sys.Fs.make_dir_all("/archive")?

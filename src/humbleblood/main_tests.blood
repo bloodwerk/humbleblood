@@ -12,8 +12,14 @@ test "CLI parses init and status and rejects unknown options" {
     assert verified.command is humbleblood.cli.Subcommand.Verify
     let listed: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["library", "list"])?
     assert listed.command is humbleblood.cli.Subcommand.Library { command: .List }
+    let shown: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["library", "show", "asset-1"])?
+    assert shown.command is humbleblood.cli.Subcommand.Library { command: .Show { id } } && id == "asset-1"
+    let library_status: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["library", "status"])?
+    assert library_status.command is humbleblood.cli.Subcommand.Library { command: .Status }
+    let sync_dry_run: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["library", "sync", "--dry-run"])?
+    assert sync_dry_run.command is humbleblood.cli.Subcommand.Library { command: .Sync { dry_run } } && dry_run
     let synced: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["library", "sync"])?
-    assert synced.command is humbleblood.cli.Subcommand.Library { command: .Sync }
+    assert synced.command is humbleblood.cli.Subcommand.Library { command: .Sync { dry_run } } && !dry_run
     let exported: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["export", "--format", "csv"])?
     assert exported.command is humbleblood.cli.Subcommand.Export { format } && format == "csv"
     let backup: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["backup", "--dry-run", "--format", "epub,pdf"])?
@@ -46,13 +52,17 @@ test "CLI parses the offline auth lifecycle commands" {
     assert auth_test.command is humbleblood.cli.Subcommand.Auth { command: .Test }
 }
 
-test "CLI parses the P1 doctor, search, and download commands" {
+test "CLI parses doctor, search, and selected download commands" {
     let doctor: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["doctor"])?
     assert doctor.command is humbleblood.cli.Subcommand.Doctor
     let searched: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["library", "search", "First"])?
     assert searched.command is humbleblood.cli.Subcommand.Library { command: .Search { query } } && query == "First"
-    let download: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["download", "book-1"])?
-    assert download.command is humbleblood.cli.Subcommand.Download { id } && id == "book-1"
+    let plan: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["download", "plan", "book-1"])?
+    assert plan.command is humbleblood.cli.Subcommand.Download { command: .Plan { id } } && id == "book-1"
+    let run: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["download", "run", "book-1"])?
+    assert run.command is humbleblood.cli.Subcommand.Download { command: .Run { id } } && id == "book-1"
+    let status: humbleblood.cli.Cli = cli.parse_versioned<humbleblood.cli.Cli>("humbleblood", VERSION, ["download", "status"])?
+    assert status.command is humbleblood.cli.Subcommand.Download { command: .Status }
 }
 
 test "path precedence is CLI then environment then config then default" {

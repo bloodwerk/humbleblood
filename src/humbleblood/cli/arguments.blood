@@ -12,10 +12,20 @@ pub struct GlobalOpts {
 
 @derive(cli.Command)
 pub enum LibrarySubcommand {
-    @cli.Command(help: "List locally available and imported books")
+    @cli.Command(help: "List locally available and imported books from the cached catalog")
     List,
-    @cli.Command(help: "Discover and persist purchase metadata under the archive lock; gated, no downloads")
-    Sync,
+    @cli.Command(help: "Show cached metadata for an exact asset ID")
+    Show {
+        @cli.Command(positional: true, value_name: "ID", help: "Exact cached asset ID")
+        id: str,
+    },
+    @cli.Command(help: "Show cached scan state and catalog counts")
+    Status,
+    @cli.Command(help: "Synchronize purchase metadata under the provider access gate")
+    Sync {
+        @cli.Command(long: "dry-run", help: "Do not write catalog changes")
+        dry_run: bool,
+    },
     @cli.Command(help: "Search cached metadata by title, id, or filename")
     Search {
         @cli.Command(positional: true, value_name: "QUERY", help: "Case-insensitive search text")
@@ -50,6 +60,21 @@ pub enum AuthSubcommand {
     Test,
 }
 @derive(cli.Command)
+pub enum DownloadSubcommand {
+    @cli.Command(help: "Show an offline plan for one exact asset")
+    Plan {
+        @cli.Command(positional: true, value_name: "ID", help: "Exact cached asset ID")
+        id: str,
+    },
+    @cli.Command(help: "Run one selected download; provider access remains gated")
+    Run {
+        @cli.Command(positional: true, value_name: "ID", help: "Exact cached asset ID")
+        id: str,
+    },
+    @cli.Command(help: "Show committed artifact verification status")
+    Status,
+}
+@derive(cli.Command)
 pub enum Subcommand {
     @cli.Command(help: "Create the config file and archive directory without overwriting existing files")
     Init,
@@ -80,11 +105,8 @@ pub enum Subcommand {
     },
     @cli.Command(help: "Check offline runtime dependencies, permissions, and credential backend")
     Doctor,
-    @cli.Command(help: "Download one known asset by exact id; gated")
-    Download {
-        @cli.Command(positional: true, value_name: "ID", help: "Exact asset id")
-        id: str,
-    },
+    @cli.Command(help: "Plan, run, or inspect a selected download")
+    Download { command: DownloadSubcommand },
 }
 
 @derive(cli.Command)

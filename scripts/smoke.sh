@@ -34,6 +34,9 @@ mkdir -p "$work/home"
 run --config "$work/home/config.toml" --archive "$work/home/archive" init
 run --config "$work/home/config.toml" --archive "$work/home/archive" backup --dry-run
 run --config "$work/home/config.toml" --archive "$work/home/archive" status
+run --config "$work/home/config.toml" --archive "$work/home/archive" library list >/dev/null
+run --config "$work/home/config.toml" --archive "$work/home/archive" library status >/dev/null
+run --config "$work/home/config.toml" --archive "$work/home/archive" library show missing-id >/dev/null
 
 HOME="$auth_home" bash "$root/scripts/auth-lifecycle-test.sh" "$pkg/humbleblood"
 # Synthetic import, verification, and sanitized export round trip.
@@ -61,8 +64,13 @@ expect_code 2 --config "$work/home/config.toml" --archive "$work/home/archive" e
 expect_code 2 --config "$work/home/config.toml" --archive "$work/home/archive" backup --dry-run --format exe
 expect_code 4 --config "$work/home/config.toml" --archive "$work/home/archive" backup
 expect_code 4 --config "$work/home/config.toml" --archive "$work/home/archive" library sync
+expect_code 0 --config "$work/home/config.toml" --archive "$work/home/archive" library sync --dry-run
+run --config "$work/home/config.toml" --archive "$work/home/archive" --json library sync --dry-run > "$work/home/sync-dry-run.json"
+grep -q '"network_attempted":false' "$work/home/sync-dry-run.json" || { echo "sync dry-run attempted network or omitted its safety state" >&2; exit 1; }
+grep -q '"catalog_changed":false' "$work/home/sync-dry-run.json" || { echo "sync dry-run changed the catalog" >&2; exit 1; }
 expect_code 0 --config "$work/home/config.toml" --archive "$work/home/archive" doctor
 expect_code 0 --config "$work/home/config.toml" --archive "$work/home/archive" library search smoke
-expect_code 2 --config "$work/home/config.toml" --archive "$work/home/archive" download unknown-id
+expect_code 2 --config "$work/home/config.toml" --archive "$work/home/archive" download plan unknown-id
+expect_code 0 --config "$work/home/config.toml" --archive "$work/home/archive" download status
 
 echo "compiler-free smoke passed"

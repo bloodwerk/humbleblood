@@ -29,17 +29,27 @@ humbleblood init                         # once: config + archive layout
 humbleblood import /path/book.epub       # adopt existing files
 humbleblood verify                       # recheck local artifacts against SHA-256
 humbleblood library list                 # what is in the archive
+humbleblood library show ID              # inspect one cached asset
+humbleblood library status                # cached scan and artifact state
+humbleblood library search QUERY          # search cached metadata
+humbleblood library sync [--dry-run]       # normal sync gated; dry-run is local-only
 humbleblood status                       # scan state, artifact counts
 humbleblood export --format csv          # portable sanitized inventory
 humbleblood backup --dry-run             # deterministic plan from cached metadata
+humbleblood download plan ID             # offline selected-download plan
+humbleblood download run ID              # selected execution; live provider gate remains closed
+humbleblood download status              # committed artifact verification summary
 ```
 
-All commands are offline. `backup` without `--dry-run` fails closed with exit code 4
-because live access is disabled (`network.live_enabled = false`).
+Offline commands and dry runs do not contact the provider. Only the gated fixed-origin
+session checks (`auth login --verify` and `auth test`) may contact the session-status
+endpoint when `network.live_enabled = true` and the recorded owner authorization applies.
+`backup` without `--dry-run` fails closed with exit code 4.
+`library list`, `library show`, `library status`, `library search`, `download plan`, and `download status` read only cached state. `library sync --dry-run` reads that cache, makes no provider request, and makes no catalog changes. Normal `library sync` and `download run` stop at the provider gate before network access; live transfer execution remains unavailable until format evidence is verified.
 
 ## Live-access gate
 
-Live discovery, signing, and download require all of the following before they may be
+Broad live discovery, signing, and download require all of the following before they may be
 enabled in code or configuration:
 
 1. Explicit owner authorization recorded in the task ledger.
@@ -47,14 +57,19 @@ enabled in code or configuration:
    interruption-recovery run.
 3. An updated transport host policy naming the exact Humble and CDN hosts.
 
-Until then, live use is unauthorized. Session cookies must never be supplied to any
-unauthorized run. See [security.md](security.md).
+Until then, broader live use is unauthorized and the provider gate remains closed.
+The recorded authorization permits only the fixed-origin session-status checks, whose
+owner-reported success on 2027-01-01 does not verify library, signing, or download
+formats. Session cookies must never be supplied to any unauthorized run. See
+[security.md](security.md).
 
 ## Maintenance
 
 ### State and migrations
-The inventory is schema-versioned (currently schema 5). Older archives migrate
-automatically on first load and are preserved by the journal. Never hand-edit
+The inventory is schema-versioned (currently schema 6) with optional content and
+product-entitlement IDs, first/last-seen timestamps, metadata provenance, and explicit
+scan completeness. Older archives migrate automatically on first load and are preserved
+by the journal. Never hand-edit
 `.humbleblood/`; use `verify`, `export`, and the offline commands.
 
 ### Crash recovery

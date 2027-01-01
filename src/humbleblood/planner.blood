@@ -1,6 +1,7 @@
 namespace humbleblood
 
 @derive(std.Eq, Copy, std.Json)
+@std.Json(rename_all: "snake_case")
 priv enum PlanActionKind {
     SkipVerified,
     DownloadMissing,
@@ -425,4 +426,57 @@ priv fn backup_dry_run(archive: str, state: Inventory, formats: Vec<str>) -> Bac
         formats: formats.clone(),
         actions: plan_backup(assets, locals, observations, filter),
     }
+}
+
+@derive(std.Json)
+priv struct DownloadPlanOutput {
+    generation: u64,
+    asset_id: str,
+    action: PlanActionKind,
+    relative_path: str,
+    size_bytes: Option<u64>,
+    reason: str,
+}
+
+priv fn download_plan(archive: str, state: Inventory, asset_id: str) -> DownloadPlanOutput needs { std.sys.Fs } fails { std.sys.IoError, Fault } {
+    let target: Option<AssetRevision> = .None
+    let latest_revision: u64 = 0u64
+    for row in state.assets {
+        if row.asset_id == asset_id && row.revision >= latest_revision {
+            latest_revision = row.revision
+            target = Option.Some(row.clone())
+        }
+    }
+    let .Some(revision) = target else { fail Fault.UnknownAsset }
+    let preview: BackupDryRun = backup_dry_run(archive, state, Vec.new<str>())?
+    let selected: Option<PlanAction> = .None
+    for action in preview.actions {
+        if action.asset_id == asset_id { selected = Option.Some(action.clone()) }
+    }
+    let plan: PlanAction = selected.unwrap_or(PlanAction { action: .Unavailable, asset_id: revision.asset_id.clone(), relative_path: revision.relative_path.clone(), size_bytes: revision.size_bytes, reason: "cached format metadata is incomplete", reuse_asset_id: .None })
+    DownloadPlanOutput { generation: state.generation, asset_id: plan.asset_id.clone(), action: plan.action, relative_path: plan.relative_path.clone(), size_bytes: plan.size_bytes, reason: plan.reason.clone() }
+}
+
+priv fn download_action_name(action: PlanActionKind) -> str {
+    match action {
+        .SkipVerified => "skip_verified",
+        .DownloadMissing => "download_missing",
+        .ResumePartial => "resume_partial",
+        .ReviewChanged => "review_changed",
+        .Unavailable => "unavailable",
+        .Conflict => "conflict",
+        .VerifyLocal => "verify_local",
+        .ReuseContent => "reuse_content",
+    }
+}
+
+priv fn render_download_plan(output: DownloadPlanOutput, json: bool) -> str {
+    if json { return std.json.encode(output) }
+    let size: str = match output.size_bytes { .Some(bytes) => std.text.show(bytes), .None => "unknown" }
+    let text: str = "Download plan (offline, no provider request): ${download_action_name(output.action)}\n"
+    text.push("Asset: ${output.asset_id}\n")
+    text.push("Path: ${output.relative_path}\n")
+    text.push("Expected size: ${size}\n")
+    text.push("Reason: ${output.reason}\n")
+    text
 }

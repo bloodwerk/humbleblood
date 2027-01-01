@@ -387,3 +387,28 @@ test "integrity failures are quarantined and verifying journal entries reconcile
         assert load_inventory(archive)?.local_artifacts.len() == 2u64
     }
 }
+
+test "transfer rejects traversal destinations and changed checkpoint identity" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-transfer-guards")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let archive: str = std.path.join(std.r#test.TempDir.path(dir), "archive")
+        assert ensure_archive_dir(archive)?
+        let unsafe: TransferSpec = transfer_test_spec("unsafe", "../outside.epub", Option.Some(8u64), .None)
+        let rejected: bool = try { let _ = transfer_paths(archive, unsafe)?; false } catch {
+            TransferError.UnsafePath => true,
+            error => fail error,
+        }
+        assert rejected
+        let spec: TransferSpec = transfer_test_spec("identity", "books/identity.epub", Option.Some(8u64), .None)
+        let paths: TransferPaths = transfer_paths(archive, spec)?
+        let checkpoint: TransferCheckpoint = transfer_test_checkpoint(spec)?
+        transfer_save_checkpoint(paths.checkpoint, checkpoint)?
+        let changed: TransferSpec = transfer_test_spec("identity", "books/identity.epub", Option.Some(9u64), .None)
+        let mismatch: bool = try { let _ = transfer_checkpoint_for(archive, changed, paths, .None)?; false } catch {
+            TransferError.CheckpointMismatch => true,
+            error => fail error,
+        }
+        assert mismatch
+    }
+}

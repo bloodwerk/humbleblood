@@ -4,6 +4,9 @@ const MAX_SCAN_PURCHASES: u64 = 512u64
 const MAX_SCAN_ASSETS: u64 = 8192u64
 const MAX_SCAN_SCRIPT_PATHS: u64 = 64u64
 const SCAN_REMOVAL_LIMIT: u64 = 10u64
+const MAX_SCAN_LIBRARY_PAGES: u64 = 1000u64
+const MAX_LIBRARY_REREADS: u64 = 1u64
+const MAX_SCAN_SCRIPT_TOTAL_BYTES: u64 = 8388608u64
 
 @derive(std.Eq, Copy)
 priv enum DiscoveryError {
@@ -13,8 +16,10 @@ priv enum DiscoveryError {
     RequestFailed { status: u16 },
     RequestBudget,
     InvalidScriptPath,
+    MissingAction,
+    StaleAction,
+    ProtocolMismatch,
 }
-
 priv struct MockRoute {
     method: HttpMethod,
     url: str,
@@ -27,8 +32,8 @@ priv struct MockRecord {
     url: str,
     use_session: bool,
     next_action: Option<str>,
+    body: Option<str>,
 }
-
 priv struct Provider {
     policy: TransportPolicy,
     routes: Vec<MockRoute>,
@@ -41,6 +46,27 @@ priv struct ScanReport {
     complete: bool,
     assets: Vec<AssetMetadata>,
     script_paths: Vec<str>,
+}
+
+priv struct LibraryEnumeration {
+    complete: bool,
+    reread: bool,
+    page_requests: u64,
+    entitlements: Vec<LibraryEntitlement>,
+    script_paths: Vec<str>,
+}
+
+priv struct LibraryActionContext {
+    action_id: str,
+    refreshed: bool,
+    script_paths: Vec<str>,
+}
+
+priv struct LibraryPagePass {
+    complete: bool,
+    duplicates: bool,
+    page_requests: u64,
+    entitlements: Vec<LibraryEntitlement>,
 }
 
 @derive(std.Eq, Copy)
@@ -69,6 +95,14 @@ priv struct BackupReport {
     integrity_failures: u64,
 }
 
+priv struct SelectedDownloadReport {
+    asset_id: str,
+    action: PlanActionKind,
+    signed: u64,
+    downloaded: u64,
+    integrity_failures: u64,
+}
+
 priv fn mock_provider(move policy: TransportPolicy, move routes: Vec<MockRoute>) -> Provider {
     Provider { policy, routes, records: Vec.new<MockRecord>(), real: new_curl_transport(default_transport_policy()), is_real: false }
 }
@@ -85,7 +119,7 @@ priv fn mock_next_action(headers: Vec<HttpHeader>) -> Option<str> {
 }
 
 priv fn provider_send(mut provider: Provider, request: view HttpRequest, session: Option<view SessionCookie>) -> HttpResponse needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { DiscoveryError, TransportError, std.sys.IoError } {
-    provider.records.push(MockRecord { method: request.method, url: request.url.clone(), use_session: request.use_session, next_action: mock_next_action(request.headers) })
+    provider.records.push(MockRecord { method: request.method, url: request.url.clone(), use_session: request.use_session, next_action: mock_next_action(request.headers), body: if provider.is_real { .None } else { request.body } })
     if provider.is_real {
         curl_send(mut provider.real, request, session)?
     } else {
@@ -106,6 +140,59 @@ priv fn scan_site_url(site_host: str, path: str) -> str {
     url.push(site_host)
     url.push(path)
     url
+}
+
+const LIBRARY_ACTION_NAME: str = "filterUserLibrary"
+const LIBRARY_FORM_BOUNDARY: str = "----humbleblood-verified-form-01"
+
+priv fn library_action_id_valid(value: str) -> bool {
+    if value.len() < 40u64 || value.len() > 120u64 { return false }
+    for i in 0u64..value.len() {
+        let byte: u8 = value.byte(i)
+        if !is_ascii_hex(byte) { return false }
+    }
+    true
+}
+
+priv fn append_library_form_field(mut body: str, name: str, value: str) {
+    body.push("--")
+    body.push(LIBRARY_FORM_BOUNDARY)
+    body.push("\r\nContent-Disposition: form-data; name=\"")
+    body.push(name)
+    body.push("\"\r\n\r\n")
+    body.push(value)
+    body.push("\r\n")
+}
+
+priv fn library_action_request(site_host: str, action_id: str, page: u64) -> HttpRequest fails { DiscoveryError } {
+    if !library_action_id_valid(action_id) || page == 0u64 || page > MAX_SCAN_LIBRARY_PAGES { fail DiscoveryError.ProtocolMismatch }
+    let page_text: str = ""
+    page_text.push_u64(page)
+    let cursor_text: str = ""
+    cursor_text.push_u64(page * 100u64)
+    let body: str = ""
+    append_library_form_field(mut body, "_1_requestId", "1")
+    append_library_form_field(mut body, "_1_query", "")
+    append_library_form_field(mut body, "_1_sort", "mostRecent")
+    append_library_form_field(mut body, "_1_cursor", cursor_text)
+    append_library_form_field(mut body, "_1_page", page_text)
+    append_library_form_field(mut body, "_1_limit", "100")
+    append_library_form_field(mut body, "_1_hideRevealed", "false")
+    append_library_form_field(mut body, "_1_hideExpired", "false")
+    append_library_form_field(mut body, "_1_dateExpires", "")
+    let before: str = "[{\"results\":[],\"pagination\":{\"page\":1,\"totalPages\":1,\"totalDocs\":0},\"success\":true},\"$$K1\"]"
+    append_library_form_field(mut body, "0", before)
+    body.push("--")
+    body.push(LIBRARY_FORM_BOUNDARY)
+    body.push("--\r\n")
+    if body.len() > 4096u64 { fail DiscoveryError.RequestBudget }
+    let headers: Vec<HttpHeader> = Vec.new<HttpHeader>()
+    headers.push(HttpHeader { name: "Next-Action", value: action_id.clone() })
+    headers.push(HttpHeader { name: "Accept", value: "text/x-component" })
+    let content_type: str = "multipart/form-data; boundary="
+    content_type.push(LIBRARY_FORM_BOUNDARY)
+    headers.push(HttpHeader { name: "Content-Type", value: content_type })
+    HttpRequest { method: .Post, url: scan_site_url(site_host, "/home/library"), headers, body: Option.Some(body), use_session: true }
 }
 
 priv fn scan_script_path_safe(path: str) -> bool {
@@ -140,6 +227,36 @@ priv fn scan_script_paths(html: str) -> Vec<str> {
             if !known && paths.len() < MAX_SCAN_SCRIPT_PATHS { paths.push(candidate) }
         }
         at = stop
+    }
+    paths
+}
+
+priv fn script_reference_is_external(html: str, hit: u64) -> bool {
+    let start: u64 = hit
+    loop {
+        if start == 0u64 { break }
+        let byte: u8 = html.byte(start - 1u64)
+        if byte == '"' || byte == '\'' || byte == '<' || byte == '>' || byte == ' ' || byte == '\t' || byte == '=' || byte == '(' { break }
+        start -= 1u64
+    }
+    let prefix: str = html[start..hit].clone()
+    prefix.starts_with("https://") || prefix.starts_with("http://") || prefix.starts_with("//")
+}
+
+priv fn action_script_paths(html: str) -> Vec<str> fails { DiscoveryError } {
+    if html.len() > MAX_PROTOCOL_HTML_BYTES { fail DiscoveryError.RequestBudget }
+    let marker: str = "/_next/static/chunks/"
+    let cursor: u64 = 0u64
+    loop {
+        let hit: u64 = try { std.text.find_from(html, marker, cursor)? } catch { std.NotFound { .. } => break () }
+        if script_reference_is_external(html, hit) { fail DiscoveryError.InvalidScriptPath }
+        cursor = hit + marker.len()
+    }
+    let paths: Vec<str> = scan_script_paths(html)
+    if paths.is_empty() { fail DiscoveryError.MissingAction }
+    if paths.len() >= MAX_SCAN_SCRIPT_PATHS { fail DiscoveryError.RequestBudget }
+    for path in paths {
+        if !scan_script_path_safe(path) { fail DiscoveryError.InvalidScriptPath }
     }
     paths
 }
@@ -186,6 +303,8 @@ priv fn scan_library(mut provider: Provider, site_host: str, session: Option<vie
                         asset_id: asset.asset_id.clone(),
                         title: asset.title.clone(),
                         purchase_id: asset.purchase_id.clone(),
+                        content_id: .None,
+                        product_entitlement_id: Option.Some(asset.product_entitlement_id.clone()),
                         purchase_title: detail.title.clone(),
                         entitlement_id: asset.entitlement_id.clone(),
                         download_key: asset.download_key.clone(),
@@ -274,6 +393,9 @@ priv fn find_asset_metadata(state: Inventory, asset_id: str) -> Option<AssetMeta
                 asset_id: row.asset_id.clone(),
                 title: row.title.clone(),
                 purchase_id: row.purchase_id.clone(),
+                content_id: row.content_id.clone(),
+                product_entitlement_id: row.product_entitlement_id.clone(),
+                metadata_provenance: row.metadata_provenance,
                 purchase_title: row.purchase_title.clone(),
                 entitlement_id: row.entitlement_id.clone(),
                 download_key: row.download_key.clone(),
@@ -292,14 +414,134 @@ priv fn find_asset_metadata(state: Inventory, asset_id: str) -> Option<AssetMeta
 
 priv fn flow_fetch_scripts(mut provider: Provider, site_host: str, script_paths: Vec<str>) -> Vec<str> needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { DiscoveryError, TransportError, std.sys.IoError } {
     let bodies: Vec<str> = Vec.new<str>()
+    let total_bytes: u64 = 0u64
     for path in script_paths {
         if !scan_script_path_safe(path) { fail DiscoveryError.InvalidScriptPath }
         let request: HttpRequest = HttpRequest { method: .Get, url: scan_site_url(site_host, path), headers: Vec.new<HttpHeader>(), body: .None, use_session: false }
         let response: HttpResponse = provider_send(mut provider, request, .None)?
         if response.status < 200u16 || response.status > 299u16 { fail DiscoveryError.RequestFailed { status: response.status } }
+        if response.body.len() > MAX_SIGNING_SCRIPT_BYTES { fail DiscoveryError.RequestBudget }
+        total_bytes += response.body.len()
+        if total_bytes > MAX_SCAN_SCRIPT_TOTAL_BYTES { fail DiscoveryError.RequestBudget }
         bodies.push(response.body.clone())
     }
     bodies
+}
+
+priv fn refresh_signing_action(mut provider: Provider, site_host: str, session: Option<view SessionCookie>, purchase_id: str) -> (str, Vec<str>) needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { DiscoveryError, SigningError, TransportError, std.sys.IoError } {
+    if !valid_component(purchase_id) { fail SigningError.InvalidPurchase }
+    let path: str = "/home/library/"
+    path.push(purchase_id)
+    let request: HttpRequest = HttpRequest { method: .Get, url: scan_site_url(site_host, path), headers: Vec.new<HttpHeader>(), body: .None, use_session: true }
+    let page: HttpResponse = provider_send(mut provider, request, session)?
+    if scan_denied(page) || scan_logged_out(page.body) { fail DiscoveryError.Denied }
+    if page.status < 200u16 || page.status > 299u16 { fail DiscoveryError.RequestFailed { status: page.status } }
+    let script_paths: Vec<str> = action_script_paths(page.body)?
+    let scripts: Vec<str> = flow_fetch_scripts(mut provider, site_host, script_paths)?
+    let .Some(action_id) = discover_signing_action(scripts)? else { fail SigningError.MissingAction }
+    (action_id, script_paths)
+}
+
+priv fn flow_library_action_response(mut provider: Provider, site_host: str, session: Option<view SessionCookie>, move context: LibraryActionContext, page: u64) -> (HttpResponse, LibraryActionContext) needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { DiscoveryError, SigningError, TransportError, std.sys.IoError } {
+    let request: HttpRequest = library_action_request(site_host, context.action_id, page)?
+    let response: HttpResponse = provider_send(mut provider, request, session)?
+    if scan_denied(response) || scan_logged_out(response.body) { fail DiscoveryError.Denied }
+    if response.status != 404u16 { return (response, context) }
+    if context.refreshed { fail DiscoveryError.StaleAction }
+    let page_request: HttpRequest = HttpRequest { method: .Get, url: scan_site_url(site_host, "/home/library"), headers: Vec.new<HttpHeader>(), body: .None, use_session: true }
+    let library_page: HttpResponse = provider_send(mut provider, page_request, session)?
+    if scan_denied(library_page) || scan_logged_out(library_page.body) { fail DiscoveryError.Denied }
+    if library_page.status < 200u16 || library_page.status > 299u16 { fail DiscoveryError.RequestFailed { status: library_page.status } }
+    let script_paths: Vec<str> = action_script_paths(library_page.body)?
+    let scripts: Vec<str> = flow_fetch_scripts(mut provider, site_host, script_paths)?
+    let .Some(action_id) = discover_server_action(scripts, LIBRARY_ACTION_NAME)? else { fail DiscoveryError.MissingAction }
+    if action_id == context.action_id { fail DiscoveryError.StaleAction }
+    let updated: LibraryActionContext = LibraryActionContext { action_id, refreshed: true, script_paths }
+    let retry_request: HttpRequest = library_action_request(site_host, updated.action_id, page)?
+    let retry: HttpResponse = provider_send(mut provider, retry_request, session)?
+    if scan_denied(retry) || scan_logged_out(retry.body) { fail DiscoveryError.Denied }
+    if retry.status == 404u16 { fail DiscoveryError.StaleAction }
+    (retry, updated)
+}
+
+priv fn library_action_context_copy(context: view LibraryActionContext) -> LibraryActionContext {
+    LibraryActionContext { action_id: context.action_id.clone(), refreshed: context.refreshed, script_paths: context.script_paths.clone() }
+}
+
+priv fn library_pass_add(mut entitlements: Vec<LibraryEntitlement>, entitlement: LibraryEntitlement, mut duplicates: bool) -> bool fails { ProtocolError } {
+    for existing in entitlements {
+        if existing.id == entitlement.id {
+            if existing != entitlement { fail ProtocolError.ConflictingEntitlement }
+            duplicates = true
+            return duplicates
+        }
+    }
+    if entitlements.len() >= MAX_PROTOCOL_RECORDS { fail ProtocolError.TooManyRecords }
+    entitlements.push(entitlement.clone())
+    duplicates
+}
+
+priv fn flow_library_page_pass(mut provider: Provider, site_host: str, session: Option<view SessionCookie>, move context: LibraryActionContext, max_pages: u64) -> (LibraryPagePass, LibraryActionContext) needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { DiscoveryError, SigningError, TransportError, std.sys.IoError } {
+    let entitlements: Vec<LibraryEntitlement> = Vec.new<LibraryEntitlement>()
+    let duplicates: bool = false
+    let page_requests: u64 = 0u64
+    let expected_total_pages: u64 = 0u64
+    let expected_total_docs: u64 = 0u64
+    let page: u64 = 1u64
+    loop {
+        if page > max_pages || (expected_total_pages > 0u64 && page > expected_total_pages) { break () }
+        let (response, next_context) = flow_library_action_response(mut provider, site_host, session, library_action_context_copy(context), page)?
+        context = next_context
+        page_requests += 1u64
+        if response.status < 200u16 || response.status > 299u16 { fail DiscoveryError.RequestFailed { status: response.status } }
+        let parsed: Result<LibraryActionPage, ProtocolError> = try { parse_library_action_page(response.body, page)? }
+        if parsed is .Err(error) {
+            if error == ProtocolError.ActionRejected { fail DiscoveryError.Denied }
+            if error == ProtocolError.TooManyRecords { fail DiscoveryError.RequestBudget }
+            fail DiscoveryError.ProtocolMismatch
+        }
+        let .Ok(reply) = parsed else { fail DiscoveryError.ProtocolMismatch }
+        if expected_total_pages == 0u64 {
+            expected_total_pages = reply.total_pages
+            expected_total_docs = reply.total_docs
+        } else if reply.total_pages != expected_total_pages || reply.total_docs != expected_total_docs {
+            fail DiscoveryError.ProtocolMismatch
+        }
+        if reply.duplicate_ids { duplicates = true }
+        for entitlement in reply.entitlements {
+            let add_result: Result<bool, ProtocolError> = try { library_pass_add(mut entitlements, entitlement, mut duplicates)? }
+            if add_result is .Err(error) {
+                if error == ProtocolError.TooManyRecords { fail DiscoveryError.RequestBudget }
+                fail DiscoveryError.ProtocolMismatch
+            }
+            let .Ok(saw_duplicate) = add_result else { fail DiscoveryError.ProtocolMismatch }
+            duplicates = saw_duplicate
+        }
+        if page == expected_total_pages { break () }
+        page += 1u64
+    }
+    if entitlements.len() > expected_total_docs { fail DiscoveryError.ProtocolMismatch }
+    let complete: bool = page_requests == expected_total_pages && entitlements.len() == expected_total_docs
+    (LibraryPagePass { complete, duplicates, page_requests, entitlements }, context)
+}
+
+priv fn flow_enumerate_library(mut provider: Provider, site_host: str, session: Option<view SessionCookie>, max_pages: u64) -> LibraryEnumeration needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { DiscoveryError, SigningError, TransportError, std.sys.IoError } {
+    if max_pages == 0u64 || max_pages > MAX_SCAN_LIBRARY_PAGES { fail DiscoveryError.RequestBudget }
+    let page_request: HttpRequest = HttpRequest { method: .Get, url: scan_site_url(site_host, "/home/library"), headers: Vec.new<HttpHeader>(), body: .None, use_session: true }
+    let library_page: HttpResponse = provider_send(mut provider, page_request, session)?
+    if scan_denied(library_page) || scan_logged_out(library_page.body) { fail DiscoveryError.Denied }
+    if library_page.status < 200u16 || library_page.status > 299u16 { fail DiscoveryError.LibraryUnavailable }
+    let script_paths: Vec<str> = action_script_paths(library_page.body)?
+    let scripts: Vec<str> = flow_fetch_scripts(mut provider, site_host, script_paths)?
+    let .Some(action_id) = discover_server_action(scripts, LIBRARY_ACTION_NAME)? else { fail DiscoveryError.MissingAction }
+    let context: LibraryActionContext = LibraryActionContext { action_id, refreshed: false, script_paths }
+    let (first, next_context) = flow_library_page_pass(mut provider, site_host, session, move context, max_pages)?
+    let reread: bool = first.duplicates && !first.complete
+    if reread && MAX_LIBRARY_REREADS > 0u64 {
+        let (second, final_context) = flow_library_page_pass(mut provider, site_host, session, move next_context, max_pages)?
+        return LibraryEnumeration { complete: second.complete, reread: true, page_requests: first.page_requests + second.page_requests, entitlements: second.entitlements, script_paths: final_context.script_paths }
+    }
+    LibraryEnumeration { complete: first.complete, reread: false, page_requests: first.page_requests, entitlements: first.entitlements, script_paths: next_context.script_paths }
 }
 
 priv fn flow_sign_url(mut provider: Provider, site_host: str, session: Option<view SessionCookie>, mut signing: SigningState, meta: AssetMetadata, now: u64) -> str needs { std.sys.Clock, std.sys.Env, std.sys.Process } fails { DiscoveryError, SigningError, TransportError, std.sys.IoError } {
@@ -314,20 +556,20 @@ priv fn flow_sign_url(mut provider: Provider, site_host: str, session: Option<vi
             signing.action_id = discover_signing_action(bodies)?
         }
         let action_id: str = if signing.action_id is .Some(id) { id.clone() } else { fail SigningError.MissingAction }
-        let request: HttpRequest = signing_request(SigningCall { site_host: site_host.clone(), purchase_id: meta.purchase_id.clone(), entitlement_id: meta.entitlement_id.clone(), action_id })?
+        let request: HttpRequest = signing_request(SigningCall { site_host: site_host.clone(), purchase_id: meta.purchase_id.clone(), entitlement_id: meta.entitlement_id.clone(), action_id: action_id.clone() })?
         let response: HttpResponse = provider_send(mut provider, request, session)?
-        if scan_denied(response) { fail DiscoveryError.Denied }
-        let stale_action: bool = response.status == 404u16
-        if !stale_action && (response.status < 200u16 || response.status > 299u16) { fail DiscoveryError.RequestFailed { status: response.status } }
-        let parsed: Result<SignedUrlReply, SigningError> = try { parse_signed_url_reply(response.body)? }
-        let .Ok(reply) = parsed else {
-            if attempt == 0u64 && !signing.refreshed {
-                signing.refreshed = true
-                signing.action_id = .None
-                continue(1u64)
-            }
-            fail SigningError.MalformedReply
+        if scan_denied(response) || scan_logged_out(response.body) { fail DiscoveryError.Denied }
+        if response.status == 404u16 {
+            if signing.refreshed { fail DiscoveryError.StaleAction }
+            signing.refreshed = true
+            let (refreshed_action, script_paths) = refresh_signing_action(mut provider, site_host, session, meta.purchase_id)?
+            if refreshed_action == action_id { fail DiscoveryError.StaleAction }
+            signing.action_id = Option.Some(refreshed_action)
+            signing.script_paths = script_paths
+            continue(attempt + 1u64)
         }
+        if response.status < 200u16 || response.status > 299u16 { fail DiscoveryError.RequestFailed { status: response.status } }
+        let reply: SignedUrlReply = parse_signed_url_reply(response.body)?
         if reply.expires_at is .Some(value) {
             let .Some(expiry) = rfc3339_epoch_seconds(value) else { fail SigningError.InvalidExpiry }
             if expiry <= now { fail SigningError.ExpiredReply }
@@ -337,7 +579,6 @@ priv fn flow_sign_url(mut provider: Provider, site_host: str, session: Option<vi
         break url
     }
 }
-
 priv fn flow_download(mut provider: Provider, archive: str, url: str, meta: AssetMetadata, relative_path: str) -> TransferOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, std.NotFound, std.json.Bad, StateError, DiscoveryError, TransportError, TransferError } {
     let request: HttpRequest = HttpRequest { method: .Get, url: url.clone(), headers: Vec.new<HttpHeader>(), body: .None, use_session: false }
     let response: HttpResponse = provider_send(mut provider, request, .None)?
@@ -390,4 +631,36 @@ priv fn mocked_backup_run(mut provider: Provider, archive: str, site_host: str, 
     let final_state: Inventory = load_inventory(archive)?
     let report: BackupReport = BackupReport { scan_complete: scan.complete, upserted: apply.upserted, marked_unavailable: apply.marked_unavailable, held_back: apply.held_back, plan: actions, signed, downloaded, integrity_failures }
     (final_state, report)
+}
+
+priv fn selected_download_run(mut provider: Provider, archive: str, site_host: str, session: Option<view SessionCookie>, state: Inventory, asset_id: str, now: u64) -> (Inventory, SelectedDownloadReport) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError, std.NotFound, std.json.Bad, StateError, DiscoveryError, SigningError, TransportError, TransferError } {
+    let preview: BackupDryRun = backup_dry_run(archive, state, Vec.new<str>())?
+    let selected: Option<PlanAction> = .None
+    for action in preview.actions {
+        if action.asset_id == asset_id { selected = Option.Some(action.clone()) }
+    }
+    let .Some(plan) = selected else { fail StateError.InvalidState }
+    if plan.action != .DownloadMissing && plan.action != .ResumePartial {
+        return (load_inventory(archive)?, SelectedDownloadReport { asset_id: asset_id.clone(), action: plan.action, signed: 0u64, downloaded: 0u64, integrity_failures: 0u64 })
+    }
+    let .Some(meta) = find_asset_metadata(state, asset_id) else { fail StateError.InvalidState }
+    let (action_id, script_paths) = refresh_signing_action(mut provider, site_host, session, meta.purchase_id)?
+    let signing: SigningState = SigningState { action_id: Option.Some(action_id), refreshed: false, cache: new_signing_cache(), script_paths }
+    let url: str = flow_sign_url(mut provider, site_host, session, mut signing, meta, now)?
+    signing_cache_clear(mut signing.cache)
+    let outcome: TransferOutcome = flow_download(mut provider, archive, url, meta, plan.relative_path)?
+    let downloaded: u64 = 0u64
+    let integrity_failures: u64 = 0u64
+    match outcome {
+        .Committed { .. } => downloaded = 1u64,
+        .AlreadyCommitted { .. } => (),
+        .IntegrityFailed => integrity_failures = 1u64,
+        _ => fail StateError.InvalidState,
+    }
+    let signed: u64 = 0u64
+    for record in provider.records {
+        if record.method == .Post { signed += 1u64 }
+    }
+    let final_state: Inventory = load_inventory(archive)?
+    (final_state, SelectedDownloadReport { asset_id: asset_id.clone(), action: plan.action, signed, downloaded, integrity_failures })
 }

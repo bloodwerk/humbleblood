@@ -121,6 +121,8 @@ priv fn print_status(json: bool, output: StatusOutput) -> u8 needs { std.sys.Std
         std.sys.Stdio.write_out("\n")?
     } else {
         std.sys.Stdio.write_out("Scan state: ${output.scan_state}.\n")?
+        let last_scan: str = match output.last_scan_at { .Some(timestamp) => std.text.show(timestamp), .None => "never" }
+        std.sys.Stdio.write_out("Last scan (Unix seconds): ${last_scan}; complete: ${output.last_scan_complete}.\n")?
         std.sys.Stdio.write_out("Asset revisions: ${output.asset_revisions}.\n")?
         std.sys.Stdio.write_out("Local artifacts: ${output.local_artifacts}, changed: ${output.changed}, missing: ${output.missing}.\n")?
     }
@@ -230,6 +232,30 @@ priv fn print_library(json: bool, state: Inventory) -> u8 needs { std.sys.Stdio 
     0u8
 }
 
+priv fn print_library_show(json: bool, state: Inventory, asset_id: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(render_library_show(library_show(state, asset_id), json))?
+    if json { std.sys.Stdio.write_out("\n")? }
+    0u8
+}
+
+priv fn print_library_sync_dry_run(json: bool, output: LibrarySyncDryRunOutput) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(render_library_sync_dry_run(output, json))?
+    if json { std.sys.Stdio.write_out("\n")? }
+    0u8
+}
+
+priv fn print_download_plan(json: bool, output: DownloadPlanOutput) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(render_download_plan(output, json))?
+    if json { std.sys.Stdio.write_out("\n")? }
+    0u8
+}
+
+priv fn print_download_status(json: bool, output: DownloadStatusOutput) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(render_download_status(output, json))?
+    if json { std.sys.Stdio.write_out("\n")? }
+    0u8
+}
+
 priv fn print_search(json: bool, output: SearchOutput) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(render_search(output, json))?
     if json { std.sys.Stdio.write_out("\n")? }
@@ -296,16 +322,31 @@ fn execute(cli: humbleblood.cli.Cli) -> u8 needs { std.os.Libc, std.sys.Clock, s
         .Library { command } => {
             match command {
                 .List => print_library(cli.global.json, load_inventory(archive)?)?,
+                .Show { id } => print_library_show(cli.global.json, load_inventory(archive)?, id)?,
+                .Status => print_status(cli.global.json, status_output(load_inventory(archive)?))?,
+                .Sync { dry_run } => {
+                    if dry_run {
+                        print_library_sync_dry_run(cli.global.json, library_sync_dry_run(load_inventory(archive)?))?
+                    } else {
+                        humbleblood.require_live(settings.live_enabled)?
+                        fail humbleblood.ProviderGateError.AdapterUnavailable
+                    }
+                },
                 .Search { query } => print_search(cli.global.json, search_assets(load_inventory(archive)?, query))?,
-                .Sync => { humbleblood.require_live(settings.live_enabled)?; fail humbleblood.ProviderGateError.AdapterUnavailable },
             }
         },
         .Doctor => print_doctor(cli.global.json, doctor_report(settings.storage))?,
-        .Download { id } => {
-            let state: Inventory = load_inventory(archive)?
-            let .Some(_target) = find_asset_metadata(state, id) else { fail Fault.UnknownAsset }
-            humbleblood.require_live(settings.live_enabled)?
-            fail humbleblood.ProviderGateError.AdapterUnavailable
+        .Download { command } => {
+            match command {
+                .Plan { id } => print_download_plan(cli.global.json, download_plan(archive, load_inventory(archive)?, id)?)?,
+                .Run { id } => {
+                    let state: Inventory = load_inventory(archive)?
+                    let _plan: DownloadPlanOutput = download_plan(archive, state, id)?
+                    humbleblood.require_live(settings.live_enabled)?
+                    fail humbleblood.ProviderGateError.AdapterUnavailable
+                },
+                .Status => print_download_status(cli.global.json, download_status(load_inventory(archive)?))?,
+            }
         },
         .Export { format } => print_export(format, load_inventory(archive)?)?,
         .Backup { dry_run, formats } => {

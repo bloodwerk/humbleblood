@@ -81,12 +81,16 @@ test "list and exports are portable, round-trip inventory and protect spreadshee
         assert !listing.contains(root)
         let status: StatusOutput = status_output(state)
         assert status.scan_state == "never_scanned"
+        assert status.last_scan_at is .None
+        assert status.last_scan_complete
         assert status.local_artifacts == 1u64
 
         let csv: str = export_csv(state)?
         assert csv.contains("local_artifact")
         assert csv.contains(imported.relative_path)
         assert csv.contains("integrity_status")
+        assert csv.contains("content_id")
+        assert csv.contains("metadata_provenance")
         assert csv.contains("publisher_md5")
         assert csv.contains("local_only")
         assert !csv.contains(root)
@@ -122,13 +126,46 @@ test "same-named imports with different content remain separate and unassociated
 test "cached metadata search matches title, id, and filename case-insensitively" {
     provide { std.sys.Host } {
         let assets: Vec<AssetRevision> = Vec.new<AssetRevision>()
-        assets.push(AssetRevision { asset_id: "book-1", revision: 1u64, relative_path: "books/First-Book/book-1.epub", sha256: .None, title: "First Book", purchase_title: "Bundle One", filename: "firstbook.epub" })
+        assets.push(AssetRevision { asset_id: "book-1", revision: 1u64, relative_path: "books/First-Book/book-1.epub", sha256: .None, title: "First Book", purchase_title: "Bundle One", filename: "firstbook.epub", content_id: Option.Some("content-first"), product_entitlement_id: Option.Some("product-first"), first_seen_at: Option.Some(100u64), last_seen_at: Option.Some(200u64), metadata_provenance: .SourceReviewed })
         assets.push(AssetRevision { asset_id: "book-2", revision: 1u64, relative_path: "books/Second-Book/book-2.pdf", sha256: .None, title: "Second Book", purchase_title: "Bundle Two", filename: "secondbook.pdf" })
         let state: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: 1u64, last_scan_at: .None, assets, local_artifacts: Vec.new<LocalArtifact>() }
         assert search_assets(state, "first").matches.len() == 1u64
         assert search_assets(state, "FIRST").matches[0].asset_id == "book-1"
         assert search_assets(state, "book-2").matches.len() == 1u64
         assert search_assets(state, "secondbook.pdf").matches.len() == 1u64
+        assert search_assets(state, "content-first").matches.len() == 1u64
+        assert search_assets(state, "product-first").matches.len() == 1u64
+        let shown: LibraryShowOutput = library_show(state, "book-1")
+        assert shown.found
+        assert shown.revisions.len() == 1u64
+        let shown_json: str = render_library_show(library_show(state, "book-1"), true)
+        assert shown_json.contains("content-first")
+        assert shown_json.contains("product-first")
+        assert shown_json.contains("first_seen_at")
+        assert shown_json.contains("\"source_reviewed\"")
+        let shown_text: str = render_library_show(library_show(state, "book-1"), false)
+        assert shown_text.contains("Metadata source: source_reviewed")
+        let csv: str = export_csv(state)?
+        assert csv.contains("content-first")
+        assert csv.contains("product-first")
+        assert csv.contains("source_reviewed")
+        assert csv.contains("100")
+        assert csv.contains("200")
+        let sync_dry_run: LibrarySyncDryRunOutput = library_sync_dry_run(state)
+        assert sync_dry_run.dry_run
+        assert !sync_dry_run.network_attempted
+        assert !sync_dry_run.catalog_changed
+        assert sync_dry_run.cached_asset_revisions == 2u64
+        assert render_library_sync_dry_run(sync_dry_run, true).contains("\"network_attempted\":false")
+        assert render_library_sync_dry_run(library_sync_dry_run(state), false).contains("catalog was not changed")
+        let incomplete: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: 1u64, last_scan_at: Option.Some(300u64), last_scan_complete: false, assets: Vec.new<AssetRevision>(), local_artifacts: Vec.new<LocalArtifact>() }
+        let incomplete_status: StatusOutput = status_output(incomplete)
+        assert incomplete_status.scan_state == "incomplete_scan"
+        assert !incomplete_status.last_scan_complete
+        assert std.json.encode(incomplete_status).contains("last_scan_at")
+        let missing: LibraryShowOutput = library_show(state, "missing-id")
+        assert !missing.found
+        assert render_library_show(missing, true).contains("\"found\":false")
         assert search_assets(state, "zzz").matches.is_empty()
         let text: str = render_search(search_assets(state, "first"), false)
         assert text.contains("book-1")
@@ -159,5 +196,49 @@ test "exact asset selection returns a known asset and rejects unknown ids" {
         assert find_asset_metadata(state, "book-1") is .Some
         assert find_asset_metadata(state, "book") is .None
         assert find_asset_metadata(state, "unknown") is .None
+    }
+}
+
+test "selected download plans reuse collision-safe offline planner decisions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("humbleblood-download-plan")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let archive: str = std.path.join(std.r#test.TempDir.path(dir), "archive")
+        assert ensure_archive_dir(archive)?
+        let assets: Vec<AssetRevision> = Vec.new<AssetRevision>()
+        assets.push(AssetRevision { asset_id: "book-1", revision: 1u64, relative_path: "books/book-1.epub", sha256: .None, format: "epub", platform: "linux-x64", size_bytes: Option.Some(12u64) })
+        let state: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: 7u64, last_scan_at: .None, assets, local_artifacts: Vec.new<LocalArtifact>() }
+        let plan: DownloadPlanOutput = download_plan(archive, state, "book-1")?
+        assert plan.generation == 7u64
+        assert plan.action == .DownloadMissing
+        assert plan.relative_path == "books/book-1.epub"
+        let json: str = render_download_plan(plan, true)
+        assert json.contains("download_missing")
+        assert json.contains("no local artifact exists")
+        assert !json.contains("signed")
+        let colliding: Vec<AssetRevision> = Vec.new<AssetRevision>()
+        colliding.push(AssetRevision { asset_id: "book-1", revision: 1u64, relative_path: "books/shared.epub", sha256: .None, format: "epub", platform: "linux-x64" })
+        colliding.push(AssetRevision { asset_id: "book-2", revision: 1u64, relative_path: "books/SHARED.epub", sha256: .None, format: "epub", platform: "linux-x64" })
+        let collision_state: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: 8u64, last_scan_at: .None, assets: colliding, local_artifacts: Vec.new<LocalArtifact>() }
+        assert download_plan(archive, collision_state, "book-1")?.action == .Conflict
+    }
+}
+
+test "download status reports committed artifacts without exposing transfer secrets" {
+    provide { std.sys.Host } {
+        let artifacts: Vec<LocalArtifact> = Vec.new<LocalArtifact>()
+        artifacts.push(LocalArtifact { artifact_id: "artifact-1", asset_id: Option.Some("book-1"), relative_path: "books/book-1.epub", format: "epub", size_bytes: 12u64, sha256: "sha256-local", verification_status: .Changed, integrity_status: .Corrupt })
+        artifacts.push(LocalArtifact { artifact_id: "artifact-2", asset_id: Option.Some("book-2"), relative_path: "books/book-2.pdf", format: "pdf", size_bytes: 24u64, sha256: "sha256-local-2", verification_status: .Missing, integrity_status: .PublisherVerified })
+        let state: Inventory = Inventory { schema_version: CURRENT_STATE_SCHEMA, generation: 9u64, last_scan_at: .None, assets: Vec.new<AssetRevision>(), local_artifacts: artifacts }
+        let status: DownloadStatusOutput = download_status(state)
+        assert status.local_artifacts == 2u64
+        assert status.publisher_verified == 1u64
+        assert status.changed == 1u64
+        assert status.missing == 1u64
+        assert status.integrity_failures == 1u64
+        let json: str = render_download_status(status, true)
+        assert json.contains("publisher_verified")
+        assert json.contains("integrity_failures")
+        assert !json.contains("signed")
     }
 }

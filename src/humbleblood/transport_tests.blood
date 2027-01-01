@@ -99,10 +99,12 @@ test "URL and header policy rejects unapproved targets and injection" {
     let injected: HttpRequest = HttpRequest { method: .Get, url: "https://unapproved.invalid/", headers: [HttpHeader { name: "X-Test", value: "safe\r\nCookie: leak" }], body: .None, use_session: false }
     let missing_cookie: HttpRequest = HttpRequest { method: .Get, url: "http://127.0.0.1:8080/", headers: [], body: .None, use_session: true }
     let body_injected: HttpRequest = HttpRequest { method: .Post, url: "http://127.0.0.1:8080/", headers: [], body: Option.Some("ok\nurl = \"https://evil.invalid/\""), use_session: false }
+    let multipart: HttpRequest = HttpRequest { method: .Post, url: "http://127.0.0.1:8080/", headers: [HttpHeader { name: "Content-Type", value: "multipart/form-data; boundary=fixture" }], body: Option.Some("--fixture\r\nContent-Disposition: form-data; name=\"value\"\r\n\r\nsynthetic\r\n--fixture--\r\n"), use_session: false }
     let wrong_policy: TransportPolicy = test_transport_policy()
     wrong_policy.session_host = Option.Some("other.invalid")
     let cookie_input: Vec<u8> = std.bytes.of_str("ory_session_test=synthetic-secret")
     let cookie: SessionCookie = parse_session_cookie(cookie_input.view_of())?
+    defer clear_session_cookie(move cookie)
     let local_result: Result<(), TransportError> = try { validate_request(local, policy, .None)? }
     assert local_result.is_ok()
     assert transport_error_is(bad_host, policy, .None, .UnapprovedHost)
@@ -110,8 +112,13 @@ test "URL and header policy rejects unapproved targets and injection" {
     assert transport_error_is(injected, policy, .None, .InvalidRequest)
     assert transport_error_is(missing_cookie, policy, .None, .MissingSession)
     assert transport_error_is(body_injected, policy, .None, .InvalidRequest)
+    let multipart_result: Result<(), TransportError> = try { validate_request(multipart, policy, .None)? }
+    assert multipart_result.is_ok()
+    let config_request: HttpRequest = HttpRequest { method: .Post, url: "http://127.0.0.1:8080/", headers: [], body: Option.Some("a\r\nb"), use_session: false }
+    let config_bytes: std.bytes.Bytes = curl_config(config_request, policy, .None)
+    let config_text: str = config_bytes.to_str()?
+    assert config_text.contains("data-raw = \"a\\r\\nb\"")
     assert transport_error_is(missing_cookie, wrong_policy, Option.Some(cookie), .SessionHostMismatch)
-    clear_session_cookie(move cookie)
 }
 
 test "curl argv contains policy only and loopback session travels via stdin config" {

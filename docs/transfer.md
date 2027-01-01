@@ -2,7 +2,7 @@
 
 ## Scope
 
-`transfer.blood` contains the transfer and recovery core for a single archive asset. Its private `transfer_download` entry point is not wired into the CLI yet. `backup` remains fail closed, and no Humble host has been contacted. Current evidence is Linux x86_64 under NixOS WSL2 only.
+`transfer.blood` contains the transfer and recovery core for a single archive asset. `download plan ID` uses the existing planner offline, and `download status` reports committed local artifact verification. `download run ID` remains fail-closed at the provider gate; the private `transfer_download` entry point is not wired for live CLI execution because signing and download compatibility are unverified. No Humble host has been contacted. Current evidence is Linux x86_64 under NixOS WSL2 only.
 
 Transfers are bounded to 4 GiB. Curl is invoked directly by the transport, with file output and response headers kept in a private transfer directory. Publisher MD5 checks use the Linux `md5sum` executable. SHA-256 uses Blood `std.crypto`, which remains unaudited and pre-alpha.
 
@@ -24,6 +24,6 @@ On restart, `Verifying` is reconciled from either the partial or destination fil
 
 ## Validation
 
-`transfer_tests.blood` uses synthetic files and HTTP metadata. It covers prefix reconciliation and tampering, fresh full responses, publisher MD5 and format gates, successful range resume, validator mismatch, cancellation with a validator-backed partial, completion from `416`, crash reconciliation before and after rename, inventory idempotence, and simulated disk exhaustion during range append. The disk exhaustion test verifies that the last validated prefix remains intact. No test sends a request to Humble.
+`transfer_tests.blood` uses synthetic files and HTTP metadata. It covers prefix reconciliation and tampering, fresh full responses, publisher MD5 and format gates, successful range resume, validator mismatch, cancellation with a validator-backed partial, completion from `416`, crash reconciliation before and after rename, inventory idempotence, simulated disk exhaustion during range append, unsafe traversal destinations, and checkpoint identity mismatch. Selected-download integration tests assert exact-asset signing and commit, offline skip of verified artifacts, and checksum-mismatch quarantine without publishing. The disk exhaustion test verifies that the last validated prefix remains intact. No test sends a request to Humble.
 
 This milestone does not prove real-provider response compatibility, live signed-URL handling, automatic retry timing, Windows behavior, or any target beyond the tested Linux x86_64 environment.

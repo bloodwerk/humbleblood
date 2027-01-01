@@ -7,6 +7,7 @@ const MAX_ACTION_MATCHES: u64 = 256u64
 const MAX_SIGNING_SCRIPTS: u64 = 64u64
 const MAX_SIGNING_SCRIPT_BYTES: u64 = 4194304u64
 const MAX_SIGNING_REPLY_BYTES: u64 = 4194304u64
+const MAX_SIGNING_TOTAL_SCRIPT_BYTES: u64 = 8388608u64
 const MAX_SIGNING_JSON_DEPTH: u64 = 32u64
 const MAX_SIGNED_FILES: u64 = 256u64
 const MAX_SIGNING_CACHE_ENTRIES: u64 = 128u64
@@ -145,12 +146,15 @@ priv fn signing_collect_action_ids(script: str, name: str, mut ids: Vec<str>) fa
     }
 }
 
-priv fn discover_signing_action(scripts: Vec<str>) -> Option<str> fails { SigningError } {
+priv fn discover_server_action(scripts: Vec<str>, name: str) -> Option<str> fails { SigningError } {
     if scripts.len() > MAX_SIGNING_SCRIPTS { fail SigningError.ScriptBudget }
     let ids: Vec<str> = Vec.new<str>()
+    let total_bytes: u64 = 0u64
     for script in scripts {
         if script.len() > MAX_SIGNING_SCRIPT_BYTES { fail SigningError.ScriptTooLarge }
-        signing_collect_action_ids(script, SIGNING_ACTION_NAME, mut ids)?
+        total_bytes += script.len()
+        if total_bytes > MAX_SIGNING_TOTAL_SCRIPT_BYTES { fail SigningError.ScriptBudget }
+        signing_collect_action_ids(script, name, mut ids)?
     }
     if ids.is_empty() { return .None }
     let first: str = ids[0].clone()
@@ -158,6 +162,10 @@ priv fn discover_signing_action(scripts: Vec<str>) -> Option<str> fails { Signin
         if id != first { fail SigningError.AmbiguousAction }
     }
     Option.Some(first)
+}
+
+priv fn discover_signing_action(scripts: Vec<str>) -> Option<str> fails { SigningError } {
+    discover_server_action(scripts, SIGNING_ACTION_NAME)?
 }
 
 priv fn signing_row_payload(line: str) -> Option<str> {

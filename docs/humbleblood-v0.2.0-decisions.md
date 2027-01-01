@@ -6,7 +6,7 @@
 - The supplied implementation brief and its `Zone.Identifier` were the only pre-existing dirty paths. Do not remove or rewrite either user-provided file.
 - Toolchain: Blood 0.0.28 (`#de7e0ab5`, store vintage `#b6a0044a`).
 - Baseline checks: `blood check`, `blood lint` (0 findings), `blood test --all-reaching` (66/66 passed), release build, `scripts/netns-test.sh`, `scripts/package.sh` (v0.1.0), and `scripts/smoke.sh` all exited 0. Taskledger checks: `check-0001` through `check-0007`.
-- No Humble/provider access was attempted. Live access remains disabled and unauthorized.
+- At the M0 baseline, no Humble/provider access was attempted and live access was disabled and unauthorized.
 
 ## M0 capability probes
 
@@ -32,7 +32,7 @@
 - Keyring storage remains unavailable, never a fallback. File storage is only usable when explicitly selected; session-only mode remains available. The file backend stores plaintext and provides filesystem access control, not encryption.
 
 ## Pending gates
-M5 provider authorization was recorded, but provider-access evidence remains unresolved. Keep broad live provider actions disabled and do not claim functional live integration. The fixed session-status client and `auth test` are narrowly gated by explicit `network.live_enabled` plus owner authorization; no live credential or request was available in this implementation run. Retain the Blood `std.crypto` security caveat and report native filesystem limits.
+M5 owner authorization is recorded. On 2027-01-01 the owner reported successful P0 `auth login --verify` and `auth test` session-status checks. The fixed session-status client is narrowly gated by explicit `network.live_enabled` plus owner authorization. The P1 library action enumerator and RSC decoder have synthetic coverage only; no live library request has been made, and broad provider access remains unresolved. Retain the Blood `std.crypto` security caveat and report native filesystem limits.
 
 ## M5 authorization decision
 
@@ -40,5 +40,5 @@ M5 provider authorization was recorded, but provider-access evidence remains unr
 - Agreed scope: `auth test`, then a bounded read-only library sync, then at most one small purchased-ebook transfer, then a repeat-backup check. Request budget is small and serial (no concurrency). Test asset is the owner's smallest purchased DRM-free ebook.
 - Stop conditions: stop immediately on any denial (401/403/login redirect/logged-out marker), challenge, CAPTCHA/MFA, rate-limit, protocol/schema mismatch, unexpected host, or TLS failure. No retries around denials, no challenge solving, no account mutation. Signed URLs and expiry stay in memory only.
 - Evidence rule: record only safe summaries and counts. No secret, cookie, signed URL, raw authenticated response, or account metadata appears in artifacts, journals, logs, or exports.
-- Interface caveat: the parser and endpoints are based on the pinned upstream source review, not a verified live provider-permitted interface. The run will stop on any shape mismatch and report it rather than work around it.
-- Status: the initial record was blocked before execution because no session credential was stored (`credentials/session.cookie` was absent). The P0 session-status client and `auth login --verify`/`auth test` are now implemented with synthetic coverage. This implementation run still had no credential and made no provider request. To perform the authorized P0 smoke, the owner must use a protected local prompt with `auth.storage = "file"` and `network.live_enabled = true`, preferably under an isolated `XDG_CONFIG_HOME`; never provide the cookie in chat, argv, or environment. The broader provider gate remains closed pending separate format evidence.
+- Interface caveat: wire-format observations are based on the public `janisc/hylly` repository at commit `1e16a2cc60d63baa2ba63edd3f2446222b65c161`, not a stable or provider-permitted interface. The previously cited `967311932649f06d6bb43e9fcecccd460341580c` cannot be resolved and is not a valid pin. No upstream code was copied. The run will stop on any shape mismatch and report it rather than work around it.
+- Status: the initial record was blocked before execution because no session credential was stored (`credentials/session.cookie` was absent). The P0 session-status client and `auth login --verify`/`auth test` are implemented with synthetic coverage. On 2027-01-01, the owner reported that `./humbleblood auth login --verify` returned `Session authenticated. Credential stored locally.` and that `./humbleblood auth test` returned `Humble session authenticated.` These are redacted P0 status results; no cookie or raw response was recorded. Agent-side follow-up using an assumed XDG path did not reach the network. The session-status gate is now verified; library and download formats remain unverified. The broader provider gate remains closed pending separate format evidence.
